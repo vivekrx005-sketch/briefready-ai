@@ -81,3 +81,15 @@ Tests verify:
 5. Empty & oversized input validation (`422`)
 6. Evidence validator demoting unverified Confirmed items
 7. Automatic fallback to Demo Mode when an AI key is missing/failing
+
+---
+
+## Deploying to Vercel (Frontend) + Backend
+
+- The root [vercel.json](vercel.json) builds `frontend/` automatically into `frontend/dist`.
+- Deploy the FastAPI backend (`/backend`) to Render, Railway, or Fly.io (`uvicorn app.main:app --host 0.0.0.0 --port $PORT`, setting `CORS_ORIGINS` to your Vercel URL).
+- In Vercel Project **Settings → Environment Variables**, set `VITE_API_URL` to your deployed backend URL (e.g. `https://your-backend.onrender.com`).
+- Alternatively, deploy directly from your terminal with Vercel CLI:
+  ```powershell
+  npx vercel --prod
+  ```
