@@ -132,6 +132,31 @@ export const BucketSection: React.FC<BucketSectionProps> = ({
                       <span className="rounded-full bg-[#F2F4F7] px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-[#404145]">
                         {item.category.replace(/_/g, ' ')}
                       </span>
+                      {item.polarity === 'excluded' && (
+                        <span className="rounded-full bg-slate-800 px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wide text-amber-300">
+                          EXCLUDED / OUT OF SCOPE
+                        </span>
+                      )}
+                      {item.polarity === 'optional_future' && (
+                        <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold uppercase text-amber-900">
+                          OPTIONAL FUTURE
+                        </span>
+                      )}
+                      {item.verification_state === 'rejected' && (
+                        <span className="rounded-full bg-red-600 px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wide text-white">
+                          REJECTED UNSUPPORTED EDIT
+                        </span>
+                      )}
+                      {item.verification_state === 'superseded' && (
+                        <span className="rounded-full bg-slate-500 px-2 py-0.5 text-[10px] font-bold uppercase text-white">
+                          SUPERSEDED
+                        </span>
+                      )}
+                      {item.verification_state === 'user_approved' && (
+                        <span className="rounded-full bg-amber-500 px-2 py-0.5 text-[10px] font-bold uppercase text-slate-950">
+                          USER APPROVED (NOT CLIENT VERIFIED)
+                        </span>
+                      )}
                       {item.conflict_status === 'conflict_detected' && (
                         <span className="rounded-full bg-red-600 px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wide text-white">
                           CONFLICT DETECTED
@@ -144,7 +169,7 @@ export const BucketSection: React.FC<BucketSectionProps> = ({
                       )}
                       {item.source === 'reply' && (
                         <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold uppercase text-emerald-800">
-                          From Client Reply
+                          From Client Reply{item.reply_id ? ` (${item.reply_id})` : ''}
                         </span>
                       )}
                       {hasOffsets && (
@@ -198,6 +223,13 @@ export const BucketSection: React.FC<BucketSectionProps> = ({
                         <span className="font-bold text-[#108A00] shrink-0">Quote:</span>
                         <span className="font-mono text-[11px] break-words">"{item.quote}"</span>
                       </div>
+                    )}
+
+                    {item.rejection_reason && (
+                      <p className="mt-1.5 text-xs text-red-700 font-medium">
+                        Validation failed: {item.rejection_reason}
+                        {item.original_text ? ` (Original claim: "${item.original_text}")` : ''}
+                      </p>
                     )}
 
                     {status === 'unclear' && item.question && (

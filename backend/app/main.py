@@ -99,6 +99,7 @@ def analyze_client_reply(payload: ClientReplyRequest) -> ClientReplyResponse:
         original_request=payload.original_request,
         client_reply=payload.client_reply,
         previous_reply=payload.previous_reply,
+        reply_history=payload.reply_history,
         previous_readiness_score=payload.previous_readiness_score,
         project_type_override=payload.project_type_override,
         provider_override=payload.provider,

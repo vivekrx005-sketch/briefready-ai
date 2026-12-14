@@ -34,6 +34,7 @@ from app.rules_engine import (
     detect_project_type_detailed,
     detect_vague_phrases,
     evaluate_project_checklist,
+    extract_explicit_corrections,
     extract_requirements_by_rules,
 )
 from app.schemas import (
@@ -47,11 +48,13 @@ from app.schemas import (
     EvaluateDeliverableResponse,
     ProjectType,
     RecalculateResponse,
+    ReplyRoundRecord,
     RequirementItem,
     RequirementTransition,
     ResolveConflictRequest,
     ResolveConflictResponse,
     RiskRadarItem,
+    SupersededItem,
     VaguePhraseItem,
 )
 from app.scoring import (
@@ -278,8 +281,14 @@ def run_extraction(
     if client_reply and client_reply.strip():
         vague_phrases.extend(detect_vague_phrases(client_reply, source="reply"))
 
+    superseded_items, superseded_quotes = extract_explicit_corrections(
+        request_text, client_reply=client_reply
+    )
     rule_contradictions = detect_contradictions(
-        request_text, client_reply=client_reply, project_type=effective_type
+        request_text,
+        client_reply=client_reply,
+        project_type=effective_type,
+        superseded_quotes=superseded_quotes,
     )
 
     if provider in ("demo", "mock", "rules"):
@@ -287,6 +296,7 @@ def run_extraction(
             request_text,
             client_reply=client_reply,
             contradictions=rule_contradictions,
+            superseded_quotes=superseded_quotes,
         )
         items = append_missing_category_gaps(extracted_items, project_type=effective_type)
         notices.append(
@@ -301,6 +311,8 @@ def run_extraction(
             "project_type_reason": type_reason,
             "items": items,
             "contradictions": rule_contradictions,
+            "superseded_items": superseded_items,
+            "superseded_quotes": superseded_quotes,
             "vague_phrases": vague_phrases,
             "notices": notices,
         }
@@ -349,6 +361,8 @@ def run_extraction(
             ),
             "items": merged_items,
             "contradictions": all_contradictions,
+            "superseded_items": superseded_items,
+            "superseded_quotes": superseded_quotes,
             "vague_phrases": vague_phrases,
             "notices": notices,
         }
@@ -360,6 +374,7 @@ def run_extraction(
             request_text,
             client_reply=client_reply,
             contradictions=rule_contradictions,
+            superseded_quotes=superseded_quotes,
         )
         items = append_missing_category_gaps(extracted_items, project_type=effective_type)
         return {
@@ -371,6 +386,8 @@ def run_extraction(
             "project_type_reason": type_reason,
             "items": items,
             "contradictions": rule_contradictions,
+            "superseded_items": superseded_items,
+            "superseded_quotes": superseded_quotes,
             "vague_phrases": vague_phrases,
             "notices": notices,
         }
@@ -394,9 +411,15 @@ def build_complete_analysis(
         project_type_override=project_type_override,
     )
 
+    superseded_items: list[SupersededItem] = extracted.get("superseded_items", [])
+    superseded_quotes: set[str] = extracted.get("superseded_quotes", set())
+
     verified_items, validation_notices, (verified_claims, rejected_claims) = (
         verify_requirements_with_audit(
-            request_text, extracted["items"], client_reply=client_reply
+            request_text,
+            extracted["items"],
+            client_reply=client_reply,
+            superseded_quotes=superseded_quotes,
         )
     )
     verified_contradictions, rejected_contras = verify_contradictions_with_audit(
@@ -413,6 +436,7 @@ def build_complete_analysis(
         items=verified_items,
         client_reply=client_reply,
         contradictions=verified_contradictions,
+        superseded_quotes=superseded_quotes,
     )
 
     risks = build_risk_radar(verified_items, verified_contradictions, vague_phrases)
@@ -430,10 +454,14 @@ def build_complete_analysis(
     final_brief = build_final_brief(
         verified_items, questions, deliverables, project_type
     )
+    active_contradictions = [
+        c for c in verified_contradictions if getattr(c, "status", "conflict_detected") != "resolved"
+    ]
     trust_report = build_trust_report(
         verified_claims,
         rejected_claims,
-        contradictions_count=len(verified_contradictions),
+        contradictions_count=len(active_contradictions),
+        superseded_items=superseded_items,
     )
 
     notices = list(extracted["notices"]) + validation_notices
@@ -450,6 +478,7 @@ def build_complete_analysis(
         checklist=checklist,
         vague_phrases=vague_phrases,
         contradictions=verified_contradictions,
+        superseded_items=superseded_items,
         questions=questions,
         risks=risks,
         deliverables=deliverables,
@@ -468,8 +497,51 @@ def process_client_reply(
     api_key_override: str | None = None,
     model_override: str | None = None,
     previous_reply: str | None = None,
+    reply_history: list[ReplyRoundRecord] | None = None,
 ) -> ClientReplyResponse:
     """Re-analyze original_request together with client_reply and compute exact transitions."""
+    history = list(reply_history or [])
+    if not history:
+        if previous_reply and previous_reply.strip():
+            for idx, chunk in enumerate(
+                [p.strip() for p in re.split(r"\n\s*\n", previous_reply) if p.strip()],
+                start=1,
+            ):
+                history.append(
+                    ReplyRoundRecord(reply_id=f"reply-{idx}", round_number=idx, text=chunk)
+                )
+        latest_chunk = client_reply.strip()
+        if previous_reply and previous_reply.strip() and latest_chunk.startswith(previous_reply.strip()):
+            delta_chunk = latest_chunk[len(previous_reply.strip()) :].strip()
+            if delta_chunk:
+                history.append(
+                    ReplyRoundRecord(
+                        reply_id=f"reply-{len(history) + 1}",
+                        round_number=len(history) + 1,
+                        text=delta_chunk,
+                    )
+                )
+        elif not history or history[-1].text.strip() != latest_chunk:
+            history.append(
+                ReplyRoundRecord(
+                    reply_id=f"reply-{len(history) + 1}",
+                    round_number=len(history) + 1,
+                    text=latest_chunk,
+                )
+            )
+    else:
+        latest_chunk = client_reply.strip()
+        if previous_reply and previous_reply.strip() and latest_chunk.startswith(previous_reply.strip()):
+            delta_chunk = latest_chunk[len(previous_reply.strip()) :].strip()
+            if delta_chunk and (not history or history[-1].text.strip() != delta_chunk):
+                history.append(
+                    ReplyRoundRecord(
+                        reply_id=f"reply-{len(history) + 1}",
+                        round_number=len(history) + 1,
+                        text=delta_chunk,
+                    )
+                )
+
     baseline = build_complete_analysis(
         original_request,
         client_reply=previous_reply,
@@ -488,9 +560,24 @@ def process_client_reply(
         project_type_override=project_type_override or baseline.project_type,
     )
 
+    latest_reply_id = history[-1].reply_id if history else "reply-1"
+    prev_reply_len = len(previous_reply.strip()) if previous_reply and previous_reply.strip() else 0
+    attributed_items: list[RequirementItem] = []
+    for item in updated.items:
+        if item.source == "reply" and item.start is not None:
+            rid = (
+                latest_reply_id
+                if item.start >= prev_reply_len
+                else (history[0].reply_id if history else "reply-1")
+            )
+            attributed_items.append(item.model_copy(update={"reply_id": rid}))
+        else:
+            attributed_items.append(item)
+    updated = updated.model_copy(update={"items": attributed_items, "reply_history": history})
+
     before_score = (
         previous_readiness_score
-        if previous_readiness_score is not None
+        if previous_readiness_score is not None and not previous_reply
         else baseline.readiness.score
     )
     after_score = updated.readiness.score
@@ -522,10 +609,12 @@ def process_client_reply(
         for i in updated.items
         if i.status == "confirmed"
         and (i.category, i.text.lower()) not in base_confirmed_keys
-        and ((i.quote or "").strip().lower() not in base_confirmed_quotes)
+        and (
+            i.polarity == "excluded"
+            or (i.quote or "").strip().lower() not in base_confirmed_quotes
+        )
     ]
 
-    # Match newly confirmed requirement items to checklist labels cleanly (1-to-1, never double counting)
     for item in newly_confirmed_items:
         item_quote_norm = (item.quote or "").strip().lower()
         from_st = base_status_by_cat.get(item.category, "missing")
@@ -546,7 +635,7 @@ def process_client_reply(
             None,
         )
 
-        if matched_chk and matched_chk.quote:
+        if matched_chk and matched_chk.quote and item.polarity != "excluded":
             matched_quotes.add(matched_chk.quote.strip().lower())
             prev_chk = base_chk_by_key.get(matched_chk.key)
             chk_from = prev_chk.status if prev_chk and prev_chk.status in ("missing", "unclear") else from_st
@@ -581,24 +670,48 @@ def process_client_reply(
     still_missing = [i for i in updated.items if i.status == "missing"]
     still_unclear = [i for i in updated.items if i.status == "unclear"]
 
+    base_item_sigs = {(i.category, i.text.lower()) for i in baseline.items}
+    newly_introduced = [
+        i for i in updated.items if i.status != "missing" and (i.category, i.text.lower()) not in base_item_sigs
+    ]
+
+    updated_q_set = {q.question.strip().lower() for q in updated.questions}
+    resolved_questions = [
+        q.question for q in baseline.questions if q.question.strip().lower() not in updated_q_set
+    ]
+
+    updated_r_set = {(r.title.strip().lower(), r.evidence_or_gap.strip().lower()) for r in updated.risks}
+    resolved_risks = [
+        r.title
+        for r in baseline.risks
+        if (r.title.strip().lower(), r.evidence_or_gap.strip().lower()) not in updated_r_set
+    ]
+
     base_contra_titles = {c.title.lower() for c in baseline.contradictions}
     new_contradictions = [
         c for c in updated.contradictions if c.title.lower() not in base_contra_titles
     ]
+    superseded_requirements = list(updated.superseded_items)
 
     if moved_to_confirmed:
         moved_names = ", ".join(t.label for t in moved_to_confirmed[:4])
         extra = f" (+{len(moved_to_confirmed) - 4} more)" if len(moved_to_confirmed) > 4 else ""
-        conflict_note = (
-            f" Warning: {len(new_contradictions)} conflict(s) detected and held for clarification."
-            if new_contradictions
-            else ""
-        )
-        change_summary = (
+        parts = [
             f"{len(moved_to_confirmed)} requirement(s) moved to Confirmed from verified reply evidence "
-            f"(Confirmed: {confirmed_before} → {confirmed_after}): {moved_names}{extra}. "
-            f"Readiness changed from {before_score}% to {after_score}% "
-            f"({'+' if score_delta >= 0 else ''}{score_delta}%).{conflict_note}"
+            f"(Confirmed: {confirmed_before} → {confirmed_after}): {moved_names}{extra}.",
+            f"Readiness changed from {before_score}% to {after_score}% ({'+' if score_delta >= 0 else ''}{score_delta}%).",
+        ]
+        if superseded_requirements:
+            parts.append(f"Superseded {len(superseded_requirements)} prior statement(s) via explicit correction.")
+        if resolved_questions:
+            parts.append(f"Resolved {len(resolved_questions)} question(s).")
+        if new_contradictions:
+            parts.append(f"Warning: {len(new_contradictions)} conflict(s) detected and held for clarification.")
+        change_summary = " ".join(parts)
+    elif superseded_requirements:
+        change_summary = (
+            f"Applied {len(superseded_requirements)} explicit correction(s) "
+            f"(Superseded prior value; Readiness: {before_score}% → {after_score}%)."
         )
     elif new_contradictions:
         change_summary = (
@@ -621,6 +734,7 @@ def process_client_reply(
     return ClientReplyResponse(
         original_request=original_request,
         client_reply=client_reply,
+        reply_history=history,
         analysis=updated,
         before_score=before_score,
         after_score=after_score,
@@ -631,6 +745,10 @@ def process_client_reply(
         after_risks_count=after_risks_count,
         resolved_risks_count=resolved_risks_count,
         moved_to_confirmed=moved_to_confirmed,
+        newly_introduced=newly_introduced,
+        resolved_questions=resolved_questions,
+        resolved_risks=resolved_risks,
+        superseded_requirements=superseded_requirements,
         still_missing=still_missing,
         still_unclear=still_unclear,
         new_contradictions=new_contradictions,
@@ -648,9 +766,15 @@ def recalculate_brief_state(
     client_reply: str | None = None,
 ) -> RecalculateResponse:
     """Re-verify edited/moved items against source evidence and recompute all downstream metrics."""
+    superseded_items, superseded_quotes = extract_explicit_corrections(
+        original_request, client_reply=client_reply
+    )
     verified_items, validation_notices, (verified_claims, rejected_claims) = (
         verify_requirements_with_audit(
-            original_request, items, client_reply=client_reply
+            original_request,
+            items,
+            client_reply=client_reply,
+            superseded_quotes=superseded_quotes,
         )
     )
     verified_contradictions, rejected_contras = verify_contradictions_with_audit(
@@ -664,6 +788,7 @@ def recalculate_brief_state(
         items=verified_items,
         client_reply=client_reply,
         contradictions=verified_contradictions,
+        superseded_quotes=superseded_quotes,
     )
     risks = build_risk_radar(verified_items, verified_contradictions, vague_phrases)
     questions = build_client_questions(
@@ -687,11 +812,14 @@ def recalculate_brief_state(
         verified_claims,
         rejected_claims,
         contradictions_count=len(active_contradictions),
+        superseded_items=superseded_items,
     )
 
     return RecalculateResponse(
         items=verified_items,
         checklist=checklist,
+        contradictions=verified_contradictions,
+        superseded_items=superseded_items,
         questions=questions,
         risks=risks,
         deliverables=deliverables,

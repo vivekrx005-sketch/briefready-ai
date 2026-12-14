@@ -170,10 +170,21 @@ export const ClientReplyPanel: React.FC<ClientReplyPanelProps> = ({
                       Confirmed: {replyResult.confirmed_before} → {replyResult.confirmed_after}
                     </span>
                   )}
+                {replyResult.resolved_questions && replyResult.resolved_questions.length > 0 && (
+                  <span className="rounded-full border border-emerald-200 bg-white px-2.5 py-0.5 text-emerald-900">
+                    Questions resolved: {replyResult.resolved_questions.length}
+                  </span>
+                )}
                 {replyResult.resolved_risks_count !== undefined &&
                   replyResult.resolved_risks_count > 0 && (
                     <span className="rounded-full border border-emerald-200 bg-white px-2.5 py-0.5 text-emerald-900">
                       Risks resolved: {replyResult.resolved_risks_count}
+                    </span>
+                  )}
+                {replyResult.superseded_requirements &&
+                  replyResult.superseded_requirements.length > 0 && (
+                    <span className="rounded-full border border-amber-200 bg-white px-2.5 py-0.5 text-amber-900">
+                      Superseded: {replyResult.superseded_requirements.length}
                     </span>
                   )}
               </div>
@@ -206,6 +217,42 @@ export const ClientReplyPanel: React.FC<ClientReplyPanelProps> = ({
               </span>
             </div>
           </div>
+
+          {/* Chronological Reply History & Superseded Corrections */}
+          {replyResult.reply_history && replyResult.reply_history.length > 0 && (
+            <div className="rounded-xl border border-[#E4E5E7] bg-[#F7F8FA] p-3 space-y-1.5 text-xs">
+              <p className="font-bold text-[#181818]">
+                Chronological Reply History ({replyResult.reply_history.length} round
+                {replyResult.reply_history.length > 1 ? 's' : ''})
+              </p>
+              <ul className="space-y-1">
+                {replyResult.reply_history.map((round) => (
+                  <li key={round.reply_id} className="text-[#404145]">
+                    <span className="font-mono font-bold text-[#108A00]">
+                      #{round.round_number} ({round.reply_id}):
+                    </span>{' '}
+                    "{round.text}"
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {replyResult.superseded_requirements &&
+            replyResult.superseded_requirements.length > 0 && (
+              <div className="rounded-xl border border-amber-200 bg-amber-50/40 p-3 space-y-1 text-xs">
+                <p className="font-bold text-amber-900">
+                  Explicit Corrections Applied ({replyResult.superseded_requirements.length})
+                </p>
+                <ul className="list-disc pl-4 space-y-0.5 text-[#404145]">
+                  {replyResult.superseded_requirements.map((sup, i) => (
+                    <li key={i}>
+                      Superseded "{sup.previous_quote}" → Active confirmed: "{sup.new_quote}"
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
 
           {/* Moved to Confirmed */}
           <div>

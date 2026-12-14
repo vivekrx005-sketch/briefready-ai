@@ -38,6 +38,7 @@ import {
   RequirementItem,
   RequirementStatus,
   RiskRadarItem,
+  SupersededItem,
   TrustBenchmarkResponse,
   TrustReportSummary,
 } from './types/brief';
@@ -76,6 +77,7 @@ interface PersistedWorkspace {
   finalBrief: FinalBriefDraft | null;
   readiness: ReadinessBreakdown | null;
   trustReport: TrustReportSummary | null;
+  supersededItems?: SupersededItem[];
   replyDraft: string;
   replyResult: ClientReplyResponse | null;
   lastReplyChunk: string | null;
@@ -179,6 +181,9 @@ export function App() {
   const [trustReport, setTrustReport] = useState<TrustReportSummary | null>(
     initialSaved?.trustReport ?? null
   );
+  const [supersededItems, setSupersededItems] = useState<SupersededItem[]>(
+    initialSaved?.supersededItems ?? initialSaved?.analysis?.superseded_items ?? []
+  );
 
   // Client Reply Loop state
   const [replyDraft, setReplyDraft] = useState<string>(initialSaved?.replyDraft ?? '');
@@ -239,16 +244,29 @@ export function App() {
     }
   }, [theme]);
 
-  // Synchronous duplicate-submission guards
+  // Synchronous duplicate-submission guards & stale-recalc abort control
   const isAnalyzingRef = useRef(false);
   const isReplyingRef = useRef(false);
   const isBenchmarkingRef = useRef(false);
-  const isRecalculatingRef = useRef(false);
+  const recalcAbortRef = useRef<AbortController | null>(null);
+  const recalcSeqRef = useRef(0);
 
   useEffect(() => {
     fetchEngineStatus()
       .then((status) => setEngineStatus(status))
       .catch(() => setEngineStatus(null));
+
+    if (initialSaved?.analysedText && initialSaved?.analysis && initialSaved?.items?.length) {
+      void syncWithBackendRecalculate(initialSaved.items, {
+        originalRequest: initialSaved.analysedText,
+        clientReply: initialSaved.replyResult?.client_reply ?? null,
+        projectType: initialSaved.analysis.project_type,
+        contradictions: initialSaved.contradictions ?? initialSaved.analysis.contradictions ?? [],
+        vaguePhrases: initialSaved.analysis.vague_phrases ?? [],
+      });
+    }
+    // Run once on initial mount to check backend status and revalidate restored local state.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Persist non-sensitive workspace state across page refreshes (local browser storage only)
@@ -267,6 +285,7 @@ export function App() {
         finalBrief,
         readiness,
         trustReport,
+        supersededItems,
         replyDraft,
         replyResult,
         lastReplyChunk,
@@ -315,6 +334,7 @@ export function App() {
     finalBrief,
     readiness,
     trustReport,
+    supersededItems,
     replyDraft,
     replyResult,
     lastReplyChunk,
@@ -348,6 +368,7 @@ export function App() {
     setFinalBrief(result.final_brief);
     setReadiness(result.readiness);
     setTrustReport(result.trust_report);
+    setSupersededItems(result.superseded_items ?? []);
     setActiveTab(targetTab);
   };
 
@@ -385,24 +406,37 @@ export function App() {
     setConflictError(null);
     setQuestions(w.questions);
     setRisks(w.risks);
-    setDeliverables(w.deliverables);
-    setFinalBrief(w.finalBrief);
-    setReadiness(w.readiness);
-    setTrustReport(w.trustReport);
-    setReplyDraft(w.replyDraft);
-    setReplyResult(w.replyResult);
+    setDeliverables(w.deliverables ?? []);
+    setFinalBrief(w.finalBrief ?? null);
+    setReadiness(w.readiness ?? null);
+    setTrustReport(w.trustReport ?? null);
+    setSupersededItems(w.supersededItems ?? w.analysis?.superseded_items ?? []);
+    setReplyDraft(w.replyDraft ?? '');
+    setReplyResult(w.replyResult ?? null);
     setLastReplyChunk(w.lastReplyChunk ?? null);
     setCheckedDeliverables(w.checkedDeliverables ?? {});
     setAnsweredQuestions(w.answeredQuestions ?? {});
+    setActiveHighlight(null);
     setActiveTab(w.activeTab ?? 'dashboard');
     setError(null);
     setReplyError(null);
     setMoveWarning(null);
     setSuccessNotice(`Reopened locally saved brief: "${entry.title}"`);
+    if (w.analysedText && w.analysis && w.items) {
+      void syncWithBackendRecalculate(w.items, {
+        originalRequest: w.analysedText,
+        clientReply: w.replyResult?.client_reply ?? null,
+        projectType: w.analysis.project_type,
+        contradictions: w.contradictions ?? w.analysis.contradictions ?? [],
+        vaguePhrases: w.analysis.vague_phrases ?? [],
+      });
+    }
   };
 
   const handleResetWorkspace = () => {
     triggerHaptic(8);
+    recalcAbortRef.current?.abort();
+    recalcAbortRef.current = null;
     setInputText('');
     setAnalysedText(null);
     setAnalysis(null);
@@ -417,6 +451,7 @@ export function App() {
     setFinalBrief(null);
     setReadiness(null);
     setTrustReport(null);
+    setSupersededItems([]);
     setReplyDraft('');
     setReplyResult(null);
     setLastReplyChunk(null);
@@ -529,6 +564,7 @@ export function App() {
         originalRequest: analysedText,
         clientReply: combinedReply,
         previousReply,
+        replyHistory: replyResult?.reply_history ?? analysis.reply_history ?? [],
         previousReadinessScore: readiness?.score ?? analysis.readiness.score,
         projectTypeOverride:
           analysis.project_type !== analysis.detected_project_type
@@ -713,30 +749,73 @@ export function App() {
     });
   };
 
-  const syncWithBackendRecalculate = async (nextItems: RequirementItem[]) => {
-    if (!analysedText || !analysis || isRecalculatingRef.current) return;
-    isRecalculatingRef.current = true;
+  const syncWithBackendRecalculate = async (
+    nextItems: RequirementItem[],
+    overrideContext?: {
+      originalRequest: string;
+      clientReply: string | null;
+      projectType: ProjectType;
+      contradictions: ContradictionItem[];
+      vaguePhrases: AnalyzeResponse['vague_phrases'];
+    }
+  ) => {
+    const targetRequest = overrideContext?.originalRequest ?? analysedText;
+    const targetProjectType = overrideContext?.projectType ?? analysis?.project_type;
+    if (!targetRequest || !targetProjectType) return;
+
+    recalcAbortRef.current?.abort();
+    const controller = new AbortController();
+    recalcAbortRef.current = controller;
+    const seq = ++recalcSeqRef.current;
+
     try {
       const res = await recalculateBrief({
-        originalRequest: analysedText,
-        clientReply: replyResult?.client_reply ?? null,
-        projectType: analysis.project_type,
+        originalRequest: targetRequest,
+        clientReply:
+          overrideContext !== undefined
+            ? overrideContext.clientReply
+            : (replyResult?.client_reply ?? null),
+        projectType: targetProjectType,
         items: nextItems,
-        contradictions,
-        vaguePhrases: analysis.vague_phrases,
+        contradictions: overrideContext?.contradictions ?? contradictions,
+        vaguePhrases: overrideContext?.vaguePhrases ?? (analysis?.vague_phrases ?? []),
+        signal: controller.signal,
       });
+      if (seq !== recalcSeqRef.current || controller.signal.aborted) return;
       setItems(res.items);
       setChecklist(res.checklist);
+      const nextContradictions = res.contradictions ?? [];
+      setContradictions(nextContradictions);
       setQuestions(res.questions);
       setRisks(res.risks);
       setDeliverables(res.deliverables);
       setReadiness(res.readiness);
       setFinalBrief(res.final_brief);
       setTrustReport(res.trust_report);
+      setSupersededItems(res.superseded_items ?? []);
+      setAnalysis((prev) =>
+        prev
+          ? {
+              ...prev,
+              items: res.items,
+              checklist: res.checklist,
+              contradictions: nextContradictions,
+              questions: res.questions,
+              risks: res.risks,
+              deliverables: res.deliverables,
+              readiness: res.readiness,
+              final_brief: res.final_brief,
+              trust_report: res.trust_report,
+              superseded_items: res.superseded_items ?? prev.superseded_items,
+            }
+          : prev
+      );
     } catch {
-      // Keep local edited list if backend recalculation temporarily fails
+      // Keep local edited list if backend recalculation fails or was superseded by a newer request
     } finally {
-      isRecalculatingRef.current = false;
+      if (recalcAbortRef.current === controller) {
+        recalcAbortRef.current = null;
+      }
     }
   };
 
@@ -763,26 +842,29 @@ export function App() {
       });
       setItems(res.items);
       setChecklist(res.checklist);
-      setContradictions(res.contradictions);
+      const nextContradictions = res.contradictions ?? [];
+      setContradictions(nextContradictions);
       setQuestions(res.questions);
       setRisks(res.risks);
       setDeliverables(res.deliverables);
       setReadiness(res.readiness);
       setFinalBrief(res.final_brief);
       setTrustReport(res.trust_report);
+      setSupersededItems(res.superseded_items ?? []);
       setAnalysis((prev) =>
         prev
           ? {
               ...prev,
               items: res.items,
               checklist: res.checklist,
-              contradictions: res.contradictions,
+              contradictions: nextContradictions,
               questions: res.questions,
               risks: res.risks,
               deliverables: res.deliverables,
               readiness: res.readiness,
               final_brief: res.final_brief,
               trust_report: res.trust_report,
+              superseded_items: res.superseded_items ?? prev.superseded_items,
             }
           : prev
       );
@@ -801,7 +883,18 @@ export function App() {
   const handleEditItem = (id: string, newText: string) => {
     triggerHaptic(6);
     setMoveWarning(null);
-    const nextItems = items.map((it) => (it.id === id ? { ...it, text: newText } : it));
+    const nextItems = items.map((it) =>
+      it.id === id
+        ? {
+            ...it,
+            text: newText,
+            manually_edited: true,
+            original_text: it.original_text ?? it.text,
+            verification_state: 'unverified' as const,
+            rejection_reason: null,
+          }
+        : it
+    );
     setItems(nextItems);
     void syncWithBackendRecalculate(nextItems);
   };
@@ -811,10 +904,18 @@ export function App() {
     const target = items.find((it) => it.id === id);
     if (!target) return;
 
-    // Core honesty rule: NEVER promote an unquoted assumption into Confirmed!
-    if (nextStatus === 'confirmed' && (!target.quote || !target.quote.trim())) {
+    // Core honesty rule: NEVER promote an unquoted or rejected claim into Confirmed!
+    if (
+      nextStatus === 'confirmed' &&
+      (!target.quote ||
+        !target.quote.trim() ||
+        target.verification_state === 'rejected' ||
+        (target.manually_edited && target.verification_state !== 'client_verified'))
+    ) {
       setMoveWarning(
-        `Cannot mark "${target.text}" as Confirmed without a verbatim client quote. Paste a client reply with the client's answer first.`
+        target.rejection_reason
+          ? `Cannot mark "${target.text}" as Confirmed: ${target.rejection_reason}`
+          : `Cannot mark "${target.text}" as Confirmed without verified client evidence. Paste a client reply with supporting evidence first.`
       );
       return;
     }
@@ -1909,6 +2010,7 @@ export function App() {
                           originalRequest: analysedText,
                           contradictions,
                           replyResult,
+                          supersededItems,
                         }
                       );
                       await writeToClipboard(text);
@@ -1925,6 +2027,7 @@ export function App() {
                           originalRequest: analysedText,
                           contradictions,
                           replyResult,
+                          supersededItems,
                         }
                       );
                     }}
@@ -1940,6 +2043,7 @@ export function App() {
                           originalRequest: analysedText,
                           contradictions,
                           replyResult,
+                          supersededItems,
                         }
                       );
                     }}

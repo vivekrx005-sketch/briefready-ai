@@ -55,7 +55,9 @@ export const TrustReportPanel: React.FC<TrustReportPanelProps> = ({
           </div>
           {trustReport && (
             <span className="rounded-full bg-[#181818] px-3 py-1 text-xs font-mono font-bold text-white">
-              {trustReport.verification_rate}% verified
+              {trustReport.total_claims_checked === 0
+                ? trustReport.status_message || 'No claims to verify'
+                : `${trustReport.verification_rate}% verified`}
             </span>
           )}
         </div>
@@ -64,6 +66,10 @@ export const TrustReportPanel: React.FC<TrustReportPanelProps> = ({
           <div className="rounded-xl border border-dashed border-[#D5D8DC] bg-[#F9FAFB] p-4 text-xs text-slate-500">
             Analyze a client brief to inspect its claim-by-claim verification and rejection audit, or
             run the 20-request pipeline benchmark below.
+          </div>
+        ) : trustReport.total_claims_checked === 0 ? (
+          <div className="rounded-xl border border-dashed border-[#D5D8DC] bg-[#F9FAFB] p-4 text-xs text-slate-500">
+            {trustReport.status_message || 'No claims to verify in this brief yet.'}
           </div>
         ) : (
           <>
@@ -108,6 +114,28 @@ export const TrustReportPanel: React.FC<TrustReportPanelProps> = ({
                   {trustReport.verification_rate}%
                 </p>
               </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-[#404145]">
+              <span className="rounded-full border border-[#E4E5E7] bg-[#F7F8FA] px-2.5 py-0.5">
+                Original Evidence: {trustReport.original_evidence_count ?? 0}
+              </span>
+              <span className="rounded-full border border-[#E4E5E7] bg-[#F7F8FA] px-2.5 py-0.5">
+                Reply Evidence: {trustReport.reply_evidence_count ?? 0}
+              </span>
+              <span className="rounded-full border border-[#E4E5E7] bg-[#F7F8FA] px-2.5 py-0.5">
+                Held in Unclear: {trustReport.held_claims_count ?? 0}
+              </span>
+              {(trustReport.unsupported_edits_count ?? 0) > 0 && (
+                <span className="rounded-full border border-red-200 bg-red-50 px-2.5 py-0.5 text-red-800 font-bold">
+                  Unsupported Edits Rejected: {trustReport.unsupported_edits_count}
+                </span>
+              )}
+              {(trustReport.superseded_claims_count ?? 0) > 0 && (
+                <span className="rounded-full border border-[#E4E5E7] bg-[#F7F8FA] px-2.5 py-0.5">
+                  Superseded Corrections: {trustReport.superseded_claims_count}
+                </span>
+              )}
             </div>
 
             <div className="space-y-1">

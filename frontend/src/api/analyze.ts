@@ -7,6 +7,7 @@ import {
   ProjectType,
   ProviderChoice,
   RecalculateResponse,
+  ReplyRoundRecord,
   RequirementItem,
   ResolveConflictResponse,
   TrustBenchmarkResponse,
@@ -54,10 +55,19 @@ async function parseErrorDetail(response: Response): Promise<string> {
 async function postJson<T>(
   path: string,
   payload: Record<string, unknown>,
-  timeoutMs = 25000
+  timeoutMs = 25000,
+  externalSignal?: AbortSignal
 ): Promise<T> {
   const controller = new AbortController();
   const timeoutId = window.setTimeout(() => controller.abort(), timeoutMs);
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
 
   try {
     const response = await fetch(`${API_BASE_URL}${path}`, {
@@ -79,6 +89,9 @@ async function postJson<T>(
       throw err;
     }
     if (err instanceof DOMException && err.name === 'AbortError') {
+      if (externalSignal?.aborted) {
+        throw new ApiError('Request superseded by a newer update.');
+      }
       throw new ApiError(
         `Request timed out after ${Math.round(timeoutMs / 1000)} seconds. Please try again.`
       );
@@ -89,6 +102,9 @@ async function postJson<T>(
     );
   } finally {
     window.clearTimeout(timeoutId);
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
   }
 }
 
@@ -122,6 +138,7 @@ export async function submitClientReply(params: {
   originalRequest: string;
   clientReply: string;
   previousReply?: string | null;
+  replyHistory?: ReplyRoundRecord[];
   previousReadinessScore?: number;
   projectTypeOverride?: ProjectType | null;
   provider?: ProviderChoice;
@@ -131,6 +148,7 @@ export async function submitClientReply(params: {
     original_request: params.originalRequest,
     client_reply: params.clientReply,
     previous_reply: params.previousReply ?? null,
+    reply_history: params.replyHistory ?? [],
     previous_readiness_score: params.previousReadinessScore ?? null,
     project_type_override: params.projectTypeOverride ?? null,
     provider: params.provider ?? 'auto',
@@ -161,15 +179,21 @@ export async function recalculateBrief(params: {
   items: RequirementItem[];
   contradictions: ContradictionItem[];
   vaguePhrases: VaguePhraseItem[];
+  signal?: AbortSignal;
 }): Promise<RecalculateResponse> {
-  return postJson<RecalculateResponse>('/brief/recalculate', {
-    original_request: params.originalRequest,
-    client_reply: params.clientReply || null,
-    project_type: params.projectType,
-    items: params.items,
-    contradictions: params.contradictions,
-    vague_phrases: params.vaguePhrases,
-  });
+  return postJson<RecalculateResponse>(
+    '/brief/recalculate',
+    {
+      original_request: params.originalRequest,
+      client_reply: params.clientReply || null,
+      project_type: params.projectType,
+      items: params.items,
+      contradictions: params.contradictions,
+      vague_phrases: params.vaguePhrases,
+    },
+    25000,
+    params.signal
+  );
 }
 
 export async function resolveBriefConflict(params: {

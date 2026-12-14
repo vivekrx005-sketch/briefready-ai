@@ -7,23 +7,55 @@ export type ProviderChoice = 'auto' | 'gemini' | 'claude' | 'demo';
 export type EvidenceSource = 'original' | 'reply';
 
 export type ConflictStatus = 'none' | 'conflict_detected' | 'resolved';
+export type RequirementPolarity = 'required' | 'excluded' | 'optional_future' | 'uncertain';
+export type VerificationState =
+  | 'client_verified'
+  | 'rejected'
+  | 'held_unclear'
+  | 'user_approved'
+  | 'unverified'
+  | 'superseded';
 
 export interface RequirementItem {
   id: string;
   text: string;
   category: string;
   status: RequirementStatus;
+  polarity?: RequirementPolarity;
+  verification_state?: VerificationState;
   conflict_status?: ConflictStatus;
   conflict_id?: string | null;
   quote: string | null;
   start: number | null;
   end: number | null;
   source?: EvidenceSource | null;
+  reply_id?: string | null;
   checklist_key?: string | null;
   question: string | null;
   priority: QuestionPriority | null;
   why_it_matters: string | null;
   suggested_default: string | null;
+  manually_edited?: boolean;
+  original_text?: string | null;
+  superseded_by?: string | null;
+  rejection_reason?: string | null;
+}
+
+export interface ReplyRoundRecord {
+  reply_id: string;
+  round_number: number;
+  text: string;
+}
+
+export interface SupersededItem {
+  category: string;
+  previous_text: string;
+  previous_quote: string;
+  previous_source: EvidenceSource;
+  new_value: string;
+  new_quote: string;
+  new_source: EvidenceSource;
+  reason: string;
 }
 
 export interface ChecklistItem {
@@ -130,8 +162,14 @@ export interface TrustReportSummary {
   total_claims_checked: number;
   verified_claims_count: number;
   rejected_claims_count: number;
+  held_claims_count?: number;
+  unsupported_edits_count?: number;
+  superseded_claims_count?: number;
+  original_evidence_count?: number;
+  reply_evidence_count?: number;
   contradictions_count?: number;
   verification_rate: number;
+  status_message?: string | null;
   verified_claims: VerifiedClaimItem[];
   rejected_claims: RejectedClaimItem[];
 }
@@ -172,6 +210,7 @@ export interface FinalBriefDraft {
   project_overview: string;
   objectives: string[];
   confirmed_scope: string[];
+  confirmed_exclusions?: string[];
   unclear_requirements: string[];
   missing_information: string[];
   technical_constraints: string[];
@@ -193,6 +232,8 @@ export interface AnalyzeResponse {
   checklist: ChecklistItem[];
   vague_phrases: VaguePhraseItem[];
   contradictions: ContradictionItem[];
+  superseded_items?: SupersededItem[];
+  reply_history?: ReplyRoundRecord[];
   questions: ClientQuestionItem[];
   risks: RiskRadarItem[];
   deliverables: DeliverableItem[];
@@ -215,6 +256,7 @@ export interface RequirementTransition {
 export interface ClientReplyResponse {
   original_request: string;
   client_reply: string;
+  reply_history?: ReplyRoundRecord[];
   analysis: AnalyzeResponse;
   before_score: number;
   after_score: number;
@@ -225,6 +267,10 @@ export interface ClientReplyResponse {
   after_risks_count?: number;
   resolved_risks_count?: number;
   moved_to_confirmed: RequirementTransition[];
+  newly_introduced?: RequirementItem[];
+  resolved_questions?: string[];
+  resolved_risks?: string[];
+  superseded_requirements?: SupersededItem[];
   still_missing: RequirementItem[];
   still_unclear: RequirementItem[];
   new_contradictions: ContradictionItem[];
@@ -235,6 +281,8 @@ export interface ClientReplyResponse {
 export interface RecalculateResponse {
   items: RequirementItem[];
   checklist: ChecklistItem[];
+  contradictions?: ContradictionItem[];
+  superseded_items?: SupersededItem[];
   questions: ClientQuestionItem[];
   risks: RiskRadarItem[];
   deliverables: DeliverableItem[];
@@ -251,6 +299,7 @@ export interface ResolveConflictResponse {
   items: RequirementItem[];
   checklist: ChecklistItem[];
   contradictions: ContradictionItem[];
+  superseded_items?: SupersededItem[];
   questions: ClientQuestionItem[];
   risks: RiskRadarItem[];
   deliverables: DeliverableItem[];

@@ -27,6 +27,7 @@ const BRIEF_LIST_SECTIONS: Array<{
 }> = [
   { key: 'objectives', title: 'Objectives' },
   { key: 'confirmed_scope', title: 'Confirmed Scope (Verified)' },
+  { key: 'confirmed_exclusions', title: 'Confirmed Exclusions (Out of Scope)' },
   { key: 'unclear_requirements', title: 'Unclear Requirements' },
   { key: 'missing_information', title: 'Missing Information' },
   { key: 'technical_constraints', title: 'Technical Constraints' },
@@ -350,7 +351,7 @@ export const DeliverablesAndBriefPanel: React.FC<DeliverablesAndBriefPanelProps>
               </label>
               <textarea
                 rows={4}
-                value={finalBrief[key].join('\n')}
+                value={(finalBrief[key] ?? []).join('\n')}
                 onChange={(e) =>
                   onUpdateBriefSection(
                     key,

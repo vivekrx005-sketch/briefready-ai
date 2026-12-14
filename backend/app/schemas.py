@@ -13,6 +13,10 @@ ProjectType = Literal["website", "app", "design", "other"]
 AnalysisMode = Literal["ai", "demo_rules"]
 ProviderChoice = Literal["auto", "gemini", "claude", "demo"]
 EvidenceSource = Literal["original", "reply"]
+RequirementPolarity = Literal["required", "excluded", "optional_future", "uncertain"]
+VerificationState = Literal[
+    "client_verified", "rejected", "held_unclear", "user_approved", "unverified", "superseded"
+]
 
 REQUIREMENT_CATEGORIES = (
     "project_objective",
@@ -75,17 +79,41 @@ class RequirementItem(BaseModel):
     text: str
     category: str
     status: RequirementStatus
+    polarity: RequirementPolarity = "required"
+    verification_state: VerificationState = "unverified"
     conflict_status: ConflictStatus = "none"
     conflict_id: str | None = None
     quote: str | None = None
     start: int | None = None
     end: int | None = None
     source: EvidenceSource | None = None
+    reply_id: str | None = None
     checklist_key: str | None = None
     question: str | None = None
     priority: QuestionPriority | None = None
     why_it_matters: str | None = None
     suggested_default: str | None = None
+    manually_edited: bool = False
+    original_text: str | None = None
+    superseded_by: str | None = None
+    rejection_reason: str | None = None
+
+
+class ReplyRoundRecord(BaseModel):
+    reply_id: str
+    round_number: int = Field(ge=1)
+    text: str
+
+
+class SupersededItem(BaseModel):
+    category: str
+    previous_text: str
+    previous_quote: str
+    previous_source: EvidenceSource
+    new_value: str
+    new_quote: str
+    new_source: EvidenceSource
+    reason: str
 
 
 class ChecklistItem(BaseModel):
@@ -192,8 +220,14 @@ class TrustReportSummary(BaseModel):
     total_claims_checked: int = Field(ge=0)
     verified_claims_count: int = Field(ge=0)
     rejected_claims_count: int = Field(ge=0)
+    held_claims_count: int = Field(default=0, ge=0)
+    unsupported_edits_count: int = Field(default=0, ge=0)
+    superseded_claims_count: int = Field(default=0, ge=0)
+    original_evidence_count: int = Field(default=0, ge=0)
+    reply_evidence_count: int = Field(default=0, ge=0)
     verification_rate: float = Field(ge=0.0, le=100.0)
     contradictions_count: int = Field(default=0, ge=0)
+    status_message: str | None = None
     verified_claims: list[VerifiedClaimItem]
     rejected_claims: list[RejectedClaimItem]
 
@@ -253,6 +287,7 @@ class FinalBriefDraft(BaseModel):
     project_overview: str
     objectives: list[str]
     confirmed_scope: list[str]
+    confirmed_exclusions: list[str] = Field(default_factory=list)
     unclear_requirements: list[str]
     missing_information: list[str]
     technical_constraints: list[str]
@@ -274,6 +309,8 @@ class AnalyzeResponse(BaseModel):
     checklist: list[ChecklistItem]
     vague_phrases: list[VaguePhraseItem]
     contradictions: list[ContradictionItem]
+    superseded_items: list[SupersededItem] = Field(default_factory=list)
+    reply_history: list[ReplyRoundRecord] = Field(default_factory=list)
     questions: list[ClientQuestionItem]
     risks: list[RiskRadarItem]
     deliverables: list[DeliverableItem]
@@ -290,6 +327,7 @@ class ClientReplyRequest(BaseModel):
         max_length=MAX_REPLY_CHARS,
         description="Optional prior reply text before the latest reply (for accurate repeated-reply diffing).",
     )
+    reply_history: list[ReplyRoundRecord] = Field(default_factory=list)
     previous_readiness_score: int | None = Field(default=None, ge=0, le=100)
     project_type_override: ProjectType | None = None
     provider: ProviderChoice = "auto"
@@ -331,6 +369,7 @@ class RequirementTransition(BaseModel):
 class ClientReplyResponse(BaseModel):
     original_request: str
     client_reply: str
+    reply_history: list[ReplyRoundRecord] = Field(default_factory=list)
     analysis: AnalyzeResponse
     before_score: int = Field(ge=0, le=100)
     after_score: int = Field(ge=0, le=100)
@@ -341,6 +380,10 @@ class ClientReplyResponse(BaseModel):
     after_risks_count: int = Field(default=0, ge=0)
     resolved_risks_count: int = Field(default=0, ge=0)
     moved_to_confirmed: list[RequirementTransition]
+    newly_introduced: list[RequirementItem] = Field(default_factory=list)
+    resolved_questions: list[str] = Field(default_factory=list)
+    resolved_risks: list[str] = Field(default_factory=list)
+    superseded_requirements: list[SupersededItem] = Field(default_factory=list)
     still_missing: list[RequirementItem]
     still_unclear: list[RequirementItem]
     new_contradictions: list[ContradictionItem]
@@ -420,6 +463,8 @@ class RecalculateRequest(BaseModel):
 class RecalculateResponse(BaseModel):
     items: list[RequirementItem]
     checklist: list[ChecklistItem]
+    contradictions: list[ContradictionItem] = Field(default_factory=list)
+    superseded_items: list[SupersededItem] = Field(default_factory=list)
     questions: list[ClientQuestionItem]
     risks: list[RiskRadarItem]
     deliverables: list[DeliverableItem]
@@ -463,6 +508,7 @@ class ResolveConflictResponse(BaseModel):
     items: list[RequirementItem]
     checklist: list[ChecklistItem]
     contradictions: list[ContradictionItem]
+    superseded_items: list[SupersededItem] = Field(default_factory=list)
     questions: list[ClientQuestionItem]
     risks: list[RiskRadarItem]
     deliverables: list[DeliverableItem]

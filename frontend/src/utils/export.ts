@@ -6,6 +6,7 @@ import {
   FinalBriefDraft,
   ProjectType,
   ReadinessBreakdown,
+  SupersededItem,
 } from '../types/brief';
 
 export type ExportFormat = 'text' | 'markdown';
@@ -14,6 +15,7 @@ export interface BriefExportContext {
   projectType?: ProjectType;
   originalRequest?: string | null;
   contradictions?: ContradictionItem[];
+  supersededItems?: SupersededItem[];
   replyResult?: ClientReplyResponse | null;
 }
 
@@ -54,19 +56,34 @@ export function formatFullBrief(
     }
   }
 
+  const exclusions =
+    draft.confirmed_exclusions && draft.confirmed_exclusions.length > 0
+      ? draft.confirmed_exclusions
+      : ['No explicit exclusions recorded.'];
+
+  const supersededLines =
+    ctx?.supersededItems && ctx.supersededItems.length > 0
+      ? ctx.supersededItems.map(
+          (s) =>
+            `[SUPERSEDED] "${s.previous_quote}" -> "${s.new_quote}" (${s.reason})`
+        )
+      : [];
+
   const sections: Array<[string, string[]]> = [
     ['Project Type', [ctx?.projectType ? ctx.projectType.toUpperCase() : 'UNSPECIFIED']],
     ...(ctx?.originalRequest ? [['Original Request', [ctx.originalRequest]] as [string, string[]]] : []),
     ['Project Overview', [draft.project_overview]],
     ['Objectives', draft.objectives],
-    ['Confirmed Scope (Evidence-Backed)', draft.confirmed_scope],
-    ['Unclear Requirements', draft.unclear_requirements],
+    ['Confirmed Scope (Client-Verified Evidence)', draft.confirmed_scope],
+    ['Confirmed Exclusions (Out of Scope)', exclusions],
+    ['Unclear Requirements & Unsupported Items', draft.unclear_requirements],
     ['Missing Information', draft.missing_information],
     ['Contradictions', contradictionLines],
+    ...(supersededLines.length ? [['Superseded Corrections', supersededLines] as [string, string[]]] : []),
     ['Technical Constraints', draft.technical_constraints],
     ['Budget & Timeline', draft.budget_and_timeline],
     ['Client Questions', draft.client_questions],
-    ['Assumptions Requiring Approval', draft.assumptions_requiring_approval],
+    ['Assumptions Requiring Approval (Not Client-Confirmed)', draft.assumptions_requiring_approval],
     ['Deliverables Checklist', deliverablesLines.length ? deliverablesLines : draft.deliverables_checklist],
     ...(replyUpdatesLines.length ? [['Client Reply Updates', replyUpdatesLines] as [string, string[]]] : []),
   ];
@@ -137,13 +154,26 @@ export function downloadMarkdownBrief(
   URL.revokeObjectURL(url);
 }
 
-export async function exportBriefToPdf(
+export function sanitizePdfText(text: string): string {
+  return text
+    .replace(/₹/g, 'INR ')
+    .replace(/€/g, 'EUR ')
+    .replace(/£/g, 'GBP ')
+    .replace(/[—–]/g, '--')
+    .replace(/→/g, '->')
+    .replace(/•/g, '-')
+    .replace(/[“”]/g, '"')
+    .replace(/[‘’]/g, "'")
+    .replace(/…/g, '...');
+}
+
+export async function buildBriefPdfDocument(
   draft: FinalBriefDraft,
   readiness: ReadinessBreakdown,
   deliverables: DeliverableItem[],
   checkedDeliverables: Record<string, boolean>,
   ctx?: BriefExportContext
-): Promise<void> {
+) {
   const { jsPDF } = await import('jspdf');
   const doc = new jsPDF({ unit: 'pt', format: 'a4' });
   const pageWidth = doc.internal.pageSize.getWidth();
@@ -170,7 +200,7 @@ export async function exportBriefToPdf(
     const [r, g, b] = options?.color ?? [24, 24, 24];
     doc.setTextColor(r, g, b);
 
-    const safeText = text.replace(/₹/g, 'INR ');
+    const safeText = sanitizePdfText(text);
     const lines = doc.splitTextToSize(safeText, maxWidth - indent) as string[];
     const lineHeight = size * 1.42;
 
@@ -183,7 +213,7 @@ export async function exportBriefToPdf(
   };
 
   // Header
-  writeWrapped('BriefReady AI — Evidence-Backed Project Brief', {
+  writeWrapped('BriefReady AI -- Evidence-Backed Project Brief', {
     size: 16,
     bold: true,
     color: [16, 138, 0],
@@ -208,7 +238,7 @@ export async function exportBriefToPdf(
       gapAfter: 3,
     });
     for (const item of items) {
-      writeWrapped(asBullets ? `• ${item}` : item, {
+      writeWrapped(asBullets ? `- ${item}` : item, {
         size: 9.5,
         color: [55, 60, 68],
         indent: asBullets ? 10 : 0,
@@ -223,8 +253,14 @@ export async function exportBriefToPdf(
   }
 
   addSection('Project Overview', [draft.project_overview], false);
-  addSection('Confirmed Requirements (Evidence-Backed)', draft.confirmed_scope);
-  addSection('Unclear Requirements', draft.unclear_requirements);
+  addSection('Confirmed Requirements (Client-Verified)', draft.confirmed_scope);
+  addSection(
+    'Confirmed Exclusions (Out of Scope)',
+    draft.confirmed_exclusions && draft.confirmed_exclusions.length > 0
+      ? draft.confirmed_exclusions
+      : ['No explicit exclusions recorded.']
+  );
+  addSection('Unclear & Unsupported Requirements', draft.unclear_requirements);
   addSection('Missing Requirements', draft.missing_information);
 
   const deliverablesLines = deliverables.map(
@@ -235,14 +271,24 @@ export async function exportBriefToPdf(
     deliverablesLines.length ? deliverablesLines : draft.deliverables_checklist
   );
   addSection('Client Questions', draft.client_questions);
+  addSection('Assumptions Requiring Approval (Not Client-Confirmed)', draft.assumptions_requiring_approval);
 
   const contradictionLines =
     ctx?.contradictions && ctx.contradictions.length > 0
       ? ctx.contradictions.map(
-          (c) => `${c.title}: "${c.quote_a}" vs. "${c.quote_b}" — ${c.explanation}`
+          (c) => `${c.title}: "${c.quote_a}" vs. "${c.quote_b}" -- ${c.explanation}`
         )
       : ['No contradictions detected.'];
   addSection('Contradictions', contradictionLines);
+
+  if (ctx?.supersededItems && ctx.supersededItems.length > 0) {
+    addSection(
+      'Superseded Corrections',
+      ctx.supersededItems.map(
+        (s) => `[SUPERSEDED] "${s.previous_quote}" -> "${s.new_quote}" (${s.reason})`
+      )
+    );
+  }
 
   if (ctx?.replyResult) {
     const replyLines = [
@@ -257,6 +303,23 @@ export async function exportBriefToPdf(
     addSection('Client Reply Updates', replyLines);
   }
 
+  return doc;
+}
+
+export async function exportBriefToPdf(
+  draft: FinalBriefDraft,
+  readiness: ReadinessBreakdown,
+  deliverables: DeliverableItem[],
+  checkedDeliverables: Record<string, boolean>,
+  ctx?: BriefExportContext
+): Promise<void> {
+  const doc = await buildBriefPdfDocument(
+    draft,
+    readiness,
+    deliverables,
+    checkedDeliverables,
+    ctx
+  );
   doc.save(`briefready-${ctx?.projectType ?? 'project'}-brief.pdf`);
 }
 

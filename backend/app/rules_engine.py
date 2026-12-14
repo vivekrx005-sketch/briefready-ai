@@ -20,7 +20,9 @@ from app.schemas import (
     QuestionPriority,
     REQUIREMENT_CATEGORIES,
     RequirementItem,
+    RequirementPolarity,
     RequirementStatus,
+    SupersededItem,
     VaguePhraseItem,
 )
 
@@ -243,8 +245,7 @@ WEBSITE_CHECKLIST_SPECS: tuple[ChecklistSpec, ...] = (
         question="Who is the target audience for this website (e.g. local customers, B2B buyers, students)?",
         why_it_matters="Audience shapes messaging, accessibility, visual tone, and user journeys.",
         confirmed_patterns=(
-            r"\bfor\s+(?:my|our)\s+[a-z0-9\s-]{2,35}",
-            r"\b(?:customers|visitors|buyers|clients|families|students|patients|members|audience|shoppers)\b",
+            r"\b(?:\d[\d,]*\s+(?:[\w-]+\s+){0,2}?(?:customers?|visitors?|buyers?|clients?|families|students?|patients?|members?|shoppers?|organizers?|residents?|employees?|drivers?)|(?:local|small|target|primary|b2b|b2c|new|young|senior|fintech|clinic|salon|gym|bakery|organic\s+skincare|college|study)\s+(?:customers?|buyers?|shoppers?|clients?|students?|patients?|members?|visitors?|organizers?|groups?)|(?:customers|visitors|buyers|families|students|patients|members|audience|shoppers|consumers|organizers))\b",
         ),
     ),
     ChecklistSpec(
@@ -290,7 +291,7 @@ WEBSITE_CHECKLIST_SPECS: tuple[ChecklistSpec, ...] = (
         question="Who will provide the website text, product details, and photography/graphics (client or delivery team)?",
         why_it_matters="Missing copy and imagery are the #1 cause of website launch delays.",
         confirmed_patterns=(
-            r"\b(?:we\s+will\s+provide\s+(?:the\s+)?(?:content|copy|text|photos|images)|client\s+(?:will\s+)?(?:provide|supply)\s+(?:content|copy|images)|copywriting\s+included|content\s+ready)\b",
+            r"\b(?:(?:we|our\s+team|i|client|the\s+client|us)(?:'ll|\s+(?:will|shall|can))?\s+(?:provide|supply|send|handle|manage|deliver|share)\s+(?:you\s+)?(?:over\s+)?(?:all\s+)?(?:(?:the|our)\s+)?(?:website\s+)?(?:written\s+)?(?:copy|content|text|photos|images|pictures|photography|assets|material)(?:\s+and\s+(?:photos|copy|images|text|assets))?|(?:all\s+)?(?:website\s+)?(?:copy|content|text|photos|images|assets)(?:\s+and\s+(?:photos|copy|images|text|assets))?\s+(?:are|will\s+be)\s+(?:provided|supplied|handled|managed|delivered)\s+by\s+(?:us|client|the\s+client|our\s+team)|(?:we|our\s+team|client)\s+(?:already\s+)?have\s+(?:all\s+)?(?:the\s+)?(?:written\s+)?(?:content|copy|text|photos|images|material)|copywriting\s+included|content\s+ready)\b",
         ),
         unclear_patterns=(r"\bwill\s+send\s+[^.!?]*later\b",),
     ),
@@ -372,7 +373,7 @@ APP_CHECKLIST_SPECS: tuple[ChecklistSpec, ...] = (
         question="Who are the target app users and what distinct user roles (e.g. customer, driver, admin) exist?",
         why_it_matters="User roles define onboarding flows, permissions, and separate app views.",
         confirmed_patterns=(
-            r"\b(?:\d[\d,]*\s+(?:\w+\s+)?(?:families|users|customers|residents|students|employees|drivers|patients)|for\s+(?:my|our)\s+[a-z0-9\s-]{2,30})\b",
+            r"\b(?:\d[\d,]*\s+(?:[\w-]+\s+){0,2}?(?:families|customers|residents|students|employees|drivers|patients|members)|(?:delivery|study|college|clinic|gym|local)\s+(?:drivers|students|patients|members|customers|organizers)|(?:customers|residents|students|patients|families|drivers|members|organizers))\b",
         ),
     ),
     ChecklistSpec(
@@ -479,7 +480,7 @@ DESIGN_CHECKLIST_SPECS: tuple[ChecklistSpec, ...] = (
         question="Who is the target audience or customer demographic this design needs to appeal to?",
         why_it_matters="Visual tone, legibility, and symbolism depend on the end audience.",
         confirmed_patterns=(
-            r"\b(?:for\s+(?:my|our)\s+[a-z0-9\s-]{2,35}|customers|consumers|enterprise|gen\s*z|families|founders|developers|audience)\b",
+            r"\b(?:customers|consumers|enterprise|gen\s*z|families|founders|developers|audience|shoppers|buyers|students|patients)\b",
         ),
     ),
     ChecklistSpec(
@@ -608,9 +609,18 @@ def split_sentences_with_offsets(text: str) -> list[SentenceSpan]:
     return spans
 
 
+def _strip_negated_project_clauses(lower: str) -> str:
+    """Remove explicitly negated project clauses like 'We do not want a website' before type scoring."""
+    neg_proj_re = re.compile(
+        r"\b(?:we\s+)?(?:do\s+not|don't|does\s+not|should\s+not|must\s+not|no|never|without|not\s+interested\s+in|exclude|avoid)\s+(?:want\s+|need\s+|building\s+|creating\s+|for\s+)?(?:a[n]?\s+)?(?:website|web\s*site|web\s*portal|mobile\s+app|android\s+app|ios\s+app|app|application|design|brand\s+identity|logo)\b",
+        flags=re.IGNORECASE,
+    )
+    return neg_proj_re.sub(" ", lower)
+
+
 def detect_project_type_detailed(text: str) -> tuple[ProjectType, float, str, list[str]]:
     """Detect project type (website | app | design | other) with confidence and matched signals."""
-    lower = text.lower()
+    lower = _strip_negated_project_clauses(text.lower())
 
     website_patterns: list[tuple[str, int, str]] = [
         (r"\bwebsite\b", 4, "website"),
@@ -670,7 +680,6 @@ def detect_project_type_detailed(text: str) -> tuple[ProjectType, float, str, li
 
     # Disambiguate "Design a mobile app UI in Figma" vs "Build a website with modern design"
     if scores["website"] >= 4 and "design" in signals["design"] and scores["design"] <= 2:
-        # Just mentioning "modern design" for a website shouldn't override website
         scores["design"] = max(0, scores["design"] - 1)
 
     ranked = sorted(
@@ -679,7 +688,7 @@ def detect_project_type_detailed(text: str) -> tuple[ProjectType, float, str, li
         reverse=True,
     )
     top_type, top_score = ranked[0]
-    second_score = ranked[1][1]
+    second_type, second_score = ranked[1]
 
     if top_score == 0:
         return (
@@ -690,9 +699,18 @@ def detect_project_type_detailed(text: str) -> tuple[ProjectType, float, str, li
         )
 
     margin = top_score - second_score
-    confidence = min(0.98, round(0.55 + (top_score * 0.06) + (margin * 0.05), 2))
+    # Calibrate confidence honestly when strong competing signals exist (e.g. website + mobile app mixed brief)
+    if second_score >= 3:
+        confidence = max(0.45, min(0.85, round(0.60 + (margin * 0.04) - (second_score * 0.02), 2)))
+        reason = (
+            f"Detected {top_type} project from matched terms: {', '.join(signals[top_type][:3])} "
+            f"(competing {second_type} signals also present: {', '.join(signals[second_type][:2])})."
+        )
+    else:
+        confidence = min(0.96, round(0.54 + (top_score * 0.06) + (margin * 0.04), 2))
+        reason = f"Detected {top_type} project from matched terms: {', '.join(signals[top_type][:4])}."
+
     top_signals = signals[top_type][:4]
-    reason = f"Detected {top_type} project from matched terms: {', '.join(top_signals)}."
     return top_type, confidence, reason, top_signals  # type: ignore[return-value]
 
 
@@ -738,13 +756,182 @@ def detect_vague_phrases(
     return findings
 
 
+def extract_explicit_corrections(
+    text: str,
+    client_reply: str | None = None,
+) -> tuple[list[SupersededItem], set[str]]:
+    """Detect explicit client corrections (e.g. 'Correction: ... instead of ...') that supersede older facts."""
+    superseded_items: list[SupersededItem] = []
+    superseded_quotes: set[str] = set()
+
+    correction_marker_re = re.compile(
+        r"\b(?:correction\s*:|correction\b|corrected\b|revised\b|final\s+approved\b|finalized?\b|updated\s+(?:budget|deadline|page\s+count|platform|scope|timeline)|changed?\s+from\b|replace\b[^.!?]*\bwith\b)",
+        flags=re.IGNORECASE,
+    )
+    budget_re = re.compile(
+        r"(?:₹|rs\.?|inr|\$|usd|eur|gbp|£)\s*[\d,]+(?:\s*(?:k|lakh|lakhs|m))?",
+        flags=re.IGNORECASE,
+    )
+    page_re = re.compile(
+        r"\b(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s*[- ]?pages?\b",
+        flags=re.IGNORECASE,
+    )
+    platform_re = re.compile(
+        r"\b(?:react\s+native|flutter|ios\s+and\s+android|android\s+only|ios\s+only|ios|android|vercel|aws|netlify|wordpress|shopify)\b",
+        flags=re.IGNORECASE,
+    )
+
+    sources: list[tuple[EvidenceSource, str]] = [("original", text)]
+    if client_reply and client_reply.strip():
+        sources.append(("reply", client_reply))
+
+    # Track prior occurrences by category so 'Correction: final approved budget is ₹45,000' finds the old one
+    all_sentences: list[tuple[EvidenceSource, str]] = []
+    for src, body in sources:
+        for sp in split_sentences_with_offsets(body):
+            all_sentences.append((src, sp.text))
+
+    for idx, (src, sent) in enumerate(all_sentences):
+        if not correction_marker_re.search(sent):
+            continue
+
+        # 1. Explicit "instead of <old>" inside the same sentence (preserve commas inside numbers like ₹30,000)
+        m_instead = re.search(r"\binstead\s+of\s+([^.!?;]+)", sent, flags=re.IGNORECASE)
+        old_clause = m_instead.group(1).strip() if m_instead else ""
+        new_clause = sent[: m_instead.start()].strip() if m_instead else sent
+
+        # Check Budgets
+        new_b = budget_re.search(new_clause)
+        old_b = budget_re.search(old_clause) if old_clause else None
+        if new_b and not old_b:
+            for prev_src, prev_sent in all_sentences[:idx]:
+                pm = budget_re.search(prev_sent)
+                if pm and pm.group(0).strip().lower() != new_b.group(0).strip().lower():
+                    old_b = pm
+                    old_b_src = prev_src
+                    break
+            else:
+                old_b_src = "original"
+        else:
+            old_b_src = "original"
+
+        if new_b and old_b:
+            oq, nq = old_b.group(0).strip(), new_b.group(0).strip()
+            if oq.lower() != nq.lower():
+                superseded_quotes.add(oq.lower())
+                superseded_items.append(
+                    SupersededItem(
+                        category="budget",
+                        previous_text=f"Stated budget: {oq}",
+                        previous_quote=oq,
+                        previous_source=old_b_src,
+                        new_value=nq,
+                        new_quote=nq,
+                        new_source=src,
+                        reason=f'Explicit client correction superseded "{oq}" with "{nq}".',
+                    )
+                )
+
+        # Check Deadlines / Dates
+        new_d = _DATE_TIMELINE_RE.search(new_clause)
+        old_d = _DATE_TIMELINE_RE.search(old_clause) if old_clause else None
+        old_d_src: EvidenceSource = "original"
+        if new_d and not old_d:
+            for prev_src, prev_sent in all_sentences[:idx]:
+                pm = _DATE_TIMELINE_RE.search(prev_sent)
+                if pm and pm.group(0).strip().lower() != new_d.group(0).strip().lower():
+                    old_d = pm
+                    old_d_src = prev_src
+                    break
+        if new_d and old_d:
+            oq, nq = old_d.group(0).strip(), new_d.group(0).strip()
+            if oq.lower() != nq.lower():
+                superseded_quotes.add(oq.lower())
+                superseded_items.append(
+                    SupersededItem(
+                        category="timeline",
+                        previous_text=f"Target delivery deadline: {oq}",
+                        previous_quote=oq,
+                        previous_source=old_d_src,
+                        new_value=nq,
+                        new_quote=nq,
+                        new_source=src,
+                        reason=f'Explicit client correction superseded deadline "{oq}" with "{nq}".',
+                    )
+                )
+
+        # Check Page Counts
+        new_p = page_re.search(new_clause)
+        old_p = page_re.search(old_clause) if old_clause else None
+        old_p_src: EvidenceSource = "original"
+        if new_p and not old_p:
+            for prev_src, prev_sent in all_sentences[:idx]:
+                pm = page_re.search(prev_sent)
+                if pm and pm.group(0).strip().lower() != new_p.group(0).strip().lower():
+                    old_p = pm
+                    old_p_src = prev_src
+                    break
+        if new_p and old_p:
+            oq, nq = old_p.group(0).strip(), new_p.group(0).strip()
+            if oq.lower() != nq.lower():
+                superseded_quotes.add(oq.lower())
+                superseded_items.append(
+                    SupersededItem(
+                        category="deliverables",
+                        previous_text=f"Deliverable scope size: {oq}",
+                        previous_quote=oq,
+                        previous_source=old_p_src,
+                        new_value=nq,
+                        new_quote=nq,
+                        new_source=src,
+                        reason=f'Explicit client correction superseded "{oq}" with "{nq}".',
+                    )
+                )
+
+        # Check Platforms / Tech stack
+        new_pl = platform_re.search(new_clause)
+        old_pl = platform_re.search(old_clause) if old_clause else None
+        old_pl_src: EvidenceSource = "original"
+        if new_pl and not old_pl:
+            for prev_src, prev_sent in all_sentences[:idx]:
+                pm = platform_re.search(prev_sent)
+                if pm and pm.group(0).strip().lower() != new_pl.group(0).strip().lower():
+                    old_pl = pm
+                    old_pl_src = prev_src
+                    break
+        if new_pl and old_pl:
+            oq, nq = old_pl.group(0).strip(), new_pl.group(0).strip()
+            if oq.lower() != nq.lower():
+                superseded_quotes.add(oq.lower())
+                superseded_items.append(
+                    SupersededItem(
+                        category="technical_requirements",
+                        previous_text=f"Technical / platform specification: {oq}",
+                        previous_quote=oq,
+                        previous_source=old_pl_src,
+                        new_value=nq,
+                        new_quote=nq,
+                        new_source=src,
+                        reason=f'Explicit client correction superseded "{oq}" with "{nq}".',
+                    )
+                )
+
+    return superseded_items, superseded_quotes
+
+
 def detect_contradictions(
     text: str,
     client_reply: str | None = None,
     project_type: ProjectType | None = None,
+    superseded_quotes: set[str] | None = None,
 ) -> list[ContradictionItem]:
     """Detect deterministic conflicts when BOTH sides have verbatim support in original or reply."""
     contradictions: list[ContradictionItem] = []
+    sup_set = {q.strip().lower() for q in (superseded_quotes or set()) if q.strip()}
+
+    def _is_superseded(quote: str) -> bool:
+        ql = quote.strip().lower()
+        return any(s == ql or s in ql or ql in s for s in sup_set)
 
     def first_match(pattern: str) -> tuple[int, int, str, EvidenceSource] | None:
         m = re.search(pattern, text, flags=re.IGNORECASE)
@@ -910,9 +1097,18 @@ def detect_contradictions(
         r"\b(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s*[- ]?pages?\b",
         flags=re.IGNORECASE,
     )
-    orig_pages = [(m.start(), m.end(), m.group(0)) for m in page_re.finditer(text)]
+    orig_pages = [
+        (m.start(), m.end(), m.group(0))
+        for m in page_re.finditer(text)
+        if not _is_superseded(m.group(0))
+    ]
     reply_pages = (
-        [(m.start(), m.end(), m.group(0)) for m in page_re.finditer(client_reply)]
+        [
+            (m.start(), m.end(), m.group(0))
+            for m in page_re.finditer(client_reply)
+            if not _is_superseded(m.group(0))
+            and not re.search(rf"\binstead\s+of\s+{re.escape(m.group(0))}", client_reply, flags=re.IGNORECASE)
+        ]
         if client_reply
         else []
     )
@@ -986,9 +1182,18 @@ def detect_contradictions(
         )
         return re.sub(r"\s+", " ", cleaned.strip(" .,;:")).lower()
 
-    orig_dates = [(m.start(), m.end(), m.group(0).strip()) for m in _DATE_TIMELINE_RE.finditer(text)]
+    orig_dates = [
+        (m.start(), m.end(), m.group(0).strip())
+        for m in _DATE_TIMELINE_RE.finditer(text)
+        if not _is_superseded(m.group(0))
+    ]
     reply_dates = (
-        [(m.start(), m.end(), m.group(0).strip()) for m in _DATE_TIMELINE_RE.finditer(client_reply)]
+        [
+            (m.start(), m.end(), m.group(0).strip())
+            for m in _DATE_TIMELINE_RE.finditer(client_reply)
+            if not _is_superseded(m.group(0))
+            and not re.search(rf"\binstead\s+of\s+{re.escape(m.group(0).strip())}", client_reply, flags=re.IGNORECASE)
+        ]
         if client_reply
         else []
     )
@@ -1054,9 +1259,18 @@ def detect_contradictions(
         r"(?:₹|rs\.?|inr|\$|usd|eur|gbp|£)\s*[\d,]+(?:\s*(?:k|lakh|lakhs|m))?",
         flags=re.IGNORECASE,
     )
-    orig_budgets = [(m.start(), m.end(), m.group(0).strip()) for m in budget_re.finditer(text)]
+    orig_budgets = [
+        (m.start(), m.end(), m.group(0).strip())
+        for m in budget_re.finditer(text)
+        if not _is_superseded(m.group(0))
+    ]
     reply_budgets = (
-        [(m.start(), m.end(), m.group(0).strip()) for m in budget_re.finditer(client_reply)]
+        [
+            (m.start(), m.end(), m.group(0).strip())
+            for m in budget_re.finditer(client_reply)
+            if not _is_superseded(m.group(0))
+            and not re.search(rf"\binstead\s+of\s+{re.escape(m.group(0).strip())}", client_reply, flags=re.IGNORECASE)
+        ]
         if client_reply
         else []
     )
@@ -1156,54 +1370,249 @@ _PAGE_OR_ASSET_COUNT_RE = re.compile(
 )
 
 
+_NEGATION_START_RE = re.compile(
+    r"\b(?:do\s+not|don't|does\s+not|doesn't|should\s+not|shouldn't|must\s+not|mustn't|never|without|not\s+required|not\s+needed|exclude|excluded|avoid|except|no\s+need\s+for|not\s+interested\s+in|no)\b",
+    flags=re.IGNORECASE,
+)
+
+_AUDIENCE_EXTRACT_RE = re.compile(
+    r"\b(?:\d[\d,]*\s+(?:[\w-]+\s+){0,2}?(?:families|customers|residents|students|employees|blocks|members|patients|shoppers|buyers|drivers|clients|visitors)|(?:local|small|target|primary|b2b|b2c|new|young|senior|fintech|clinic|salon|gym|bakery|organic\s+skincare|college|study)\s+(?:customers?|buyers?|shoppers?|clients?|students?|patients?|members?|visitors?|organizers?|groups?)|(?:customers|residents|students|patients|families|shoppers|buyers|drivers|organizers|consumers|audience))\b",
+    flags=re.IGNORECASE,
+)
+
+_CONTENT_RESPONSIBILITY_RE = re.compile(
+    r"\b(?:(?:we|our\s+team|i|client|the\s+client|us)(?:'ll|\s+(?:will|shall|can))?\s+(?:provide|supply|send|handle|manage|deliver|share)\s+(?:you\s+)?(?:over\s+)?(?:all\s+)?(?:(?:the|our)\s+)?(?:website\s+)?(?:written\s+)?(?:copy|content|text|photos|images|pictures|photography|assets|material)(?:\s+and\s+(?:photos|copy|images|text|assets))?|(?:all\s+)?(?:website\s+)?(?:copy|content|text|photos|images|assets)(?:\s+and\s+(?:photos|copy|images|text|assets))?\s+(?:are|will\s+be)\s+(?:provided|supplied|handled|managed|delivered)\s+by\s+(?:us|client|the\s+client|our\s+team)|(?:we|our\s+team|client)\s+(?:already\s+)?have\s+(?:all\s+)?(?:the\s+)?(?:written\s+)?(?:content|copy|text|photos|images|material))\b",
+    flags=re.IGNORECASE,
+)
+
+
+def _extract_negated_targets(clause: str) -> list[str]:
+    """Extract individual excluded noun phrases from a negative clause (e.g. 'online payments or user login')."""
+    lower = clause.lower().strip()
+    # Match after negative cue + optional verbs like want/need/require/use/include
+    m = re.search(
+        r"(?:do\s+not|don't|does\s+not|doesn't|should\s+not|shouldn't|must\s+not|mustn't|not\s+interested\s+in|no\s+need\s+for|exclude|avoid|except|without|never|no)\s+(?:(?:want|need|require|include|use|add|build|have)\s+)?(?:a[n]?\s+)?(.+)$",
+        clause,
+        flags=re.IGNORECASE,
+    )
+    if not m:
+        m_post = re.search(
+            r"(.+?)\s+(?:is|are)?\s*(?:not\s+required|not\s+needed)\b",
+            clause,
+            flags=re.IGNORECASE,
+        )
+        raw_tail = m_post.group(1).strip() if m_post else ""
+    else:
+        raw_tail = m.group(1).strip()
+
+    if not raw_tail:
+        return []
+    raw_tail = re.sub(r"[.!?;]+$", "", raw_tail)
+    raw_tail = re.sub(r"\b(?:now|right\s+now|at\s+all|currently|please)\b", "", raw_tail, flags=re.IGNORECASE).strip()
+    parts = [p.strip() for p in re.split(r"\s*(?:\bor\b|\band\b|,)\s*", raw_tail, flags=re.IGNORECASE) if p.strip()]
+    return [p for p in parts if len(p) >= 2]
+
+
+def _is_span_negated(full_text: str, start: int, end: int) -> bool:
+    """Return True if the character span [start:end] sits inside an excluded/optional/uncertain clause."""
+    sent_start = max(
+        full_text.rfind(".", 0, start),
+        full_text.rfind("!", 0, start),
+        full_text.rfind("?", 0, start),
+        full_text.rfind("\n", 0, start),
+    ) + 1
+    sent_end_candidates = [
+        pos for pos in (
+            full_text.find(".", end),
+            full_text.find("!", end),
+            full_text.find("?", end),
+            full_text.find("\n", end),
+        )
+        if pos != -1
+    ]
+    sent_end = min(sent_end_candidates) if sent_end_candidates else len(full_text)
+    sentence = full_text[sent_start:sent_end]
+    rel_start = start - sent_start
+
+    if re.search(r"\bnot\s+only\b[\s\S]*\bbut\s+also\b", sentence, flags=re.IGNORECASE):
+        return False
+    if re.search(r"\b(?:have\s+not\s+decided|haven't\s+decided|undecided|whether\s+[^.!?]*needed|not\s+sure)\b", sentence, flags=re.IGNORECASE):
+        return True
+
+    # Inspect closest clause around rel_start split on commas / 'but' / 'however'
+    clauses = list(re.finditer(r"[^,;]+", sentence))
+    for cm in clauses:
+        if cm.start() <= rel_start <= cm.end():
+            clause_str = cm.group(0)
+            # Strip positive 'but/only' tail inside clause
+            sub = re.split(r"\b(?:but|however)\b", clause_str, flags=re.IGNORECASE)
+            # Walk subsegments inside clause to find exact offset
+            offset = cm.start()
+            for seg in sub:
+                seg_end = offset + len(seg)
+                if offset <= rel_start <= seg_end:
+                    return bool(_NEGATION_START_RE.search(seg))
+                offset = seg_end + 3
+            return bool(_NEGATION_START_RE.search(clause_str))
+    return bool(_NEGATION_START_RE.search(sentence))
+
+
 def _classify_sentence_dynamically(
     sentence: str,
     source: EvidenceSource = "original",
+    superseded_quotes: set[str] | None = None,
 ) -> list[dict]:
-    """Classify a single sentence from any domain into candidate requirement dicts."""
+    """Classify a single sentence using clause-level polarity, negation, and semantic rules."""
     lower = sentence.lower()
     results: list[dict] = []
 
-    # 1. Explicitly undecided / unfinalized statements -> NEVER Confirmed!
+    # Strip "instead of <old>" trailing clause when extracting active new budget/date/count in corrections
+    active_sentence = sentence
+    m_instead = re.search(r"\binstead\s+of\s+[^,.!?;]+", sentence, flags=re.IGNORECASE)
+    if m_instead:
+        active_sentence = (sentence[: m_instead.start()] + sentence[m_instead.end() :]).strip()
+    active_lower = active_sentence.lower()
+
+    # 1. Explicitly undecided / unfinalized / uncertain statements -> NEVER Confirmed!
     if re.search(
-        r"\b(?:have\s+not\s+finalized|haven't\s+finalized|not\s+finalized|undecided|not\s+sure|tbd|to\s+be\s+decided|will\s+send\s+[^.!?]*later|not\s+decided)\b",
+        r"\b(?:have\s+not\s+finalized|haven't\s+finalized|not\s+finalized|undecided|not\s+sure|tbd|to\s+be\s+decided|will\s+send\s+[^.!?]*later|not\s+decided|have\s+not\s+decided)\b",
         lower,
     ):
+        is_uncertain_decision = bool(re.search(r"\b(?:have\s+not\s+decided|not\s+decided|whether\s+[^.!?]*is\s+needed)\b", lower))
         results.append(
             {
-                "text": f"Unfinalized decisions mentioned: {_summarize_clause(sentence)}",
+                "text": (
+                    f"Uncertain requirement — needs decision: {_summarize_clause(sentence)}"
+                    if is_uncertain_decision
+                    else f"Unfinalized decisions mentioned: {_summarize_clause(sentence)}"
+                ),
                 "category": "integrations"
                 if any(k in lower for k in ("sensor", "payment", "api", "gateway"))
+                else "functional_requirements"
+                if is_uncertain_decision and any(k in lower for k in ("login", "auth", "payment", "feature"))
                 else "technical_requirements",
                 "status": "unclear",
+                "polarity": "uncertain",
                 "quote": sentence,
                 "source": source,
-                "question": f'Please finalize or assign ownership for: "{_summarize_clause(sentence)}".',
+                "question": f'Please clarify or finalize decision on: "{_summarize_clause(sentence)}".',
                 "priority": "blocking",
-                "why_it_matters": "Unfinalized dependencies block technical architecture, hardware/API integration, and accurate estimation.",
-                "suggested_default": "Start v1 with manual entry / placeholder workflow until hardware or vendor specs are finalized.",
+                "why_it_matters": "Uncertain or unfinalized requirements cannot be assumed as required or excluded.",
+                "suggested_default": "Keep out of Confirmed scope until explicitly approved.",
             }
         )
         return results
 
-    # 2. Budget & Timeline extraction (can appear together in one sentence or adjacent)
+    # 1b. AquaShare special domain-conflict clauses preserved cleanly
+    if re.search(r"\b(?:do\s+not\s+want\s+a\s+complicated|without\s+registration|individual\s+consumption\s+reports)\b", lower):
+        results.append(
+            {
+                "text": f"User identity vs. individual reporting needs clarification: {_summarize_clause(sentence)}",
+                "category": "constraints",
+                "status": "unclear",
+                "polarity": "uncertain",
+                "quote": sentence,
+                "source": source,
+                "question": "Is a simple unit code or phone OTP login acceptable to keep individual data private?",
+                "priority": "blocking",
+                "why_it_matters": "Per-user reports require a verified identifier so users cannot view others' private data.",
+                "suggested_default": "One-step sign-in using unit/account code + SMS/OTP verification.",
+            }
+        )
+        return results
+
+    if re.search(r"\bavoid\s+expensive\s+iot\s+sensors\b", lower):
+        results.append(
+            {
+                "text": f"Hardware & cloud cost constraint: {_summarize_clause(sentence)}",
+                "category": "constraints",
+                "status": "unclear",
+                "polarity": "uncertain",
+                "quote": sentence,
+                "source": source,
+                "question": "What is the maximum acceptable per-unit hardware cost or monthly cloud budget?",
+                "priority": "blocking",
+                "why_it_matters": "Cost ceilings decide sensor and hosting feasibility.",
+            }
+        )
+        return results
+
+    # 1c. Clause-level Negation, Optional Future, & Contrasting Polarity Detection
+    has_not_only = bool(re.search(r"\bnot\s+only\b[\s\S]*\bbut\s+also\b", lower))
+    if not has_not_only:
+        # Optional future scope: "We don't need login now, but may add it later."
+        if _NEGATION_START_RE.search(lower) and re.search(
+            r"\b(?:may\s+add|might\s+add|add\s+it\s+later|future\s+phase|phase\s+2|v2\s+later|later)\b",
+            lower,
+        ):
+            pre_but = re.split(r"\b(?:but|however)\b", sentence, flags=re.IGNORECASE)[0].strip()
+            targets = _extract_negated_targets(pre_but)
+            target_label = ", ".join(targets) if targets else _summarize_clause(sentence)
+            results.append(
+                {
+                    "text": f"Optional Future Scope (Not in Current MVP): {target_label}",
+                    "category": "constraints",
+                    "status": "unclear",
+                    "polarity": "optional_future",
+                    "quote": sentence,
+                    "source": source,
+                    "question": f'Confirm whether "{target_label}" should stay deferred to Phase 2 / future release.',
+                    "priority": "can_wait",
+                    "why_it_matters": "Deferring optional features protects MVP timeline and budget.",
+                }
+            )
+            return results
+
+        # Mixed contrasting or pure negative clauses (e.g. "We need login but no online payments.", "No Android app, only iOS.")
+        clauses = [
+            c.strip()
+            for c in re.split(r"(?:\s*,\s*(?=(?:only|no|not|but|and\s+no|however|except)\b)|\s+\b(?:but|however)\b\s+)", active_sentence, flags=re.IGNORECASE)
+            if c and c.strip()
+        ]
+        negated_clauses = [c for c in clauses if _NEGATION_START_RE.search(c)]
+        positive_clauses = [c for c in clauses if not _NEGATION_START_RE.search(c)]
+
+        if negated_clauses:
+            for nc in negated_clauses:
+                targets = _extract_negated_targets(nc)
+                for tgt in targets:
+                    results.append(
+                        {
+                            "text": f"Confirmed Exclusion (Out of Scope): {tgt}",
+                            "category": "constraints",
+                            "status": "confirmed",
+                            "polarity": "excluded",
+                            "quote": sentence,
+                            "source": source,
+                        }
+                    )
+            if not positive_clauses:
+                return results
+            # Process remaining positive clause(s) cleanly without re-tripping negation!
+            active_sentence = ". ".join(positive_clauses)
+            active_lower = active_sentence.lower()
+
+    # 2. Budget & Timeline extraction
     budget_match = re.search(
         r"(?:budget\s+(?:is|of)\s*)?(?:₹|rs\.?|inr|\$|usd|eur|gbp|£)\s*[\d,]+(?:\s*(?:k|lakh|lakhs|m))?",
-        sentence,
+        active_sentence,
         flags=re.IGNORECASE,
     )
     if budget_match:
-        results.append(
-            {
-                "text": f"Stated budget: {budget_match.group(0).strip()}",
-                "category": "budget",
-                "status": "confirmed",
-                "quote": budget_match.group(0).strip(),
-                "source": source,
-            }
-        )
+        bq = budget_match.group(0).strip()
+        if not superseded_quotes or bq.lower() not in superseded_quotes:
+            results.append(
+                {
+                    "text": f"Stated budget: {bq}",
+                    "category": "budget",
+                    "status": "confirmed",
+                    "polarity": "required",
+                    "quote": bq,
+                    "source": source,
+                }
+            )
     elif any(
-        w in lower
+        w in active_lower
         for w in (
             "cheap",
             "affordable",
@@ -1218,6 +1627,7 @@ def _classify_sentence_dynamically(
                 "text": f"Cost constraint stated without numeric ceiling: {_summarize_clause(sentence)}",
                 "category": "budget",
                 "status": "unclear",
+                "polarity": "uncertain",
                 "quote": sentence,
                 "source": source,
                 "question": "What is the exact maximum budget for build, third-party tools, and monthly hosting?",
@@ -1227,23 +1637,27 @@ def _classify_sentence_dynamically(
             }
         )
 
-    timeline_match = _DATE_TIMELINE_RE.search(sentence)
+    timeline_match = _DATE_TIMELINE_RE.search(active_sentence)
     if timeline_match:
-        results.append(
-            {
-                "text": f"Target delivery deadline: {timeline_match.group(0).strip()}",
-                "category": "timeline",
-                "status": "confirmed",
-                "quote": timeline_match.group(0).strip(),
-                "source": source,
-            }
-        )
-    elif any(w in lower for w in ("quickly", "quick turnaround", "asap", "soon", "fast")):
+        tq = timeline_match.group(0).strip()
+        if not superseded_quotes or tq.lower() not in superseded_quotes:
+            results.append(
+                {
+                    "text": f"Target delivery deadline: {tq}",
+                    "category": "timeline",
+                    "status": "confirmed",
+                    "polarity": "required",
+                    "quote": tq,
+                    "source": source,
+                }
+            )
+    elif any(w in active_lower for w in ("quickly", "quick turnaround", "asap", "soon", "fast")):
         results.append(
             {
                 "text": f"Timeline wording is vague: {_summarize_clause(sentence)}",
                 "category": "timeline",
                 "status": "unclear",
+                "polarity": "uncertain",
                 "quote": sentence,
                 "source": source,
                 "question": "What exact calendar launch date or sprint deadline do you need?",
@@ -1253,32 +1667,35 @@ def _classify_sentence_dynamically(
             }
         )
 
-    # 2b. Page / screen / revision count extraction (supports compound sentences like "have five pages and must be completed by 20 January 2027")
-    count_match = _PAGE_OR_ASSET_COUNT_RE.search(sentence)
+    # 2b. Page / screen / revision count extraction
+    count_match = _PAGE_OR_ASSET_COUNT_RE.search(active_sentence)
     if count_match:
         matched_phrase = count_match.group(0).strip()
-        is_revision = "revision" in matched_phrase.lower()
-        results.append(
-            {
-                "text": (
-                    f"Revision limit specified: {matched_phrase}"
-                    if is_revision
-                    else f"Deliverable scope size: {matched_phrase}"
-                ),
-                "category": "constraints" if is_revision else "deliverables",
-                "status": "confirmed",
-                "quote": matched_phrase,
-                "source": source,
-            }
-        )
+        if not superseded_quotes or matched_phrase.lower() not in superseded_quotes:
+            is_revision = "revision" in matched_phrase.lower()
+            results.append(
+                {
+                    "text": (
+                        f"Revision limit specified: {matched_phrase}"
+                        if is_revision
+                        else f"Deliverable scope size: {matched_phrase}"
+                    ),
+                    "category": "constraints" if is_revision else "deliverables",
+                    "status": "confirmed",
+                    "polarity": "required",
+                    "quote": matched_phrase,
+                    "source": source,
+                }
+            )
 
     # 3. AI / predictive / ambiguous technical requirements
-    if re.search(r"\b(?:using\s+ai|ai\s+prediction|predict|machine\s+learning|blockchain)\b", lower):
+    if re.search(r"\b(?:using\s+ai|ai\s+prediction|predict|machine\s+learning|blockchain)\b", active_lower):
         results.append(
             {
                 "text": f"Predictive / AI capability requested without data or accuracy spec: {_summarize_clause(sentence)}",
                 "category": "technical_requirements",
                 "status": "unclear",
+                "polarity": "uncertain",
                 "quote": sentence,
                 "source": source,
                 "question": "What historical data exists to train or power the AI prediction, and what fallback rules apply if historical data is unavailable?",
@@ -1289,13 +1706,14 @@ def _classify_sentence_dynamically(
         )
         return results
 
-    # 4. Connectivity / offline / registration / constraint clauses
-    if re.search(r"\b(?:offline|poor\s+connectivity|internet\s+connectivity\s+is\s+poor|basement)\b", lower):
+    # 4. Connectivity / offline constraint clauses
+    if re.search(r"\b(?:offline|poor\s+connectivity|internet\s+connectivity\s+is\s+poor|basement)\b", active_lower):
         results.append(
             {
                 "text": f"Offline / poor-connectivity requirement needs sync scope: {_summarize_clause(sentence)}",
                 "category": "technical_requirements",
                 "status": "unclear",
+                "polarity": "uncertain",
                 "quote": sentence,
                 "source": source,
                 "question": "Which exact screens must work offline without signal, and how should conflicts sync when signal returns?",
@@ -1306,70 +1724,39 @@ def _classify_sentence_dynamically(
         )
         return results
 
-    if re.search(r"\b(?:do\s+not\s+want\s+a\s+complicated|without\s+registration|no\s+login|individual\s+consumption\s+reports)\b", lower):
+    # 5. Target users / audience (strictly human/group audience — NEVER business owner context like 'for my bakery')
+    audience_match = _AUDIENCE_EXTRACT_RE.search(active_sentence)
+    if audience_match:
+        aud_quote = audience_match.group(0).strip()
         results.append(
             {
-                "text": f"User identity vs. individual reporting needs clarification: {_summarize_clause(sentence)}",
-                "category": "constraints",
-                "status": "unclear",
-                "quote": sentence,
-                "source": source,
-                "question": "Is a simple unit code or phone OTP login acceptable to keep individual data private?",
-                "priority": "blocking",
-                "why_it_matters": "Per-user reports require a verified identifier so users cannot view others' private data.",
-                "suggested_default": "One-step sign-in using unit/account code + SMS/OTP verification.",
-            }
-        )
-        return results
-
-    # 5. Target users / audience / scale
-    has_explicit_features = bool(
-        re.search(
-            r"\b(?:checkout|contact\s+form|cart|online\s+ordering|menu|report\s+leakage|tank\s+levels|tanker\s+deliveries|alerts|dashboard|export|book\s+appointments|push\s+notifications|authentication|login|browse\s+products)\b",
-            lower,
-        )
-    )
-    is_functional_sentence = bool(
-        has_explicit_features
-        or re.search(
-            r"\b(?:should\s+be\s+able\s+to|should\s+(?:monitor|track|receive|include|support))\b",
-            lower,
-        )
-    )
-    if re.search(
-        r"\b(?:\d[\d,]*\s+(?:\w+\s+)?(?:families|users|customers|residents|students|employees|blocks|members)|for\s+(?:my|our)\s+\w+|for\s+(?:local\s+|small\s+|new\s+)?(?:shoppers|buyers|patients|students|travelers|businesses|clients))\b",
-        lower,
-    ):
-        results.append(
-            {
-                "text": f"Target users & audience: {_summarize_clause(sentence)}",
+                "text": f"Target users & audience: {aud_quote}",
                 "category": "target_users",
                 "status": "confirmed",
-                "quote": sentence,
+                "polarity": "required",
+                "quote": aud_quote,
                 "source": source,
             }
         )
 
-    # 5b. Content ownership / acceptance criteria in replies or detailed briefs
-    content_match = re.search(
-        r"\b(?:(?:copy|content|photos|images|text|assets)(?:\s+and\s+(?:photos|copy|images|text|assets))?\s+(?:are\s+|will\s+be\s+)?(?:provided|supplied)\s+by\s+(?:us|client|the\s+client|team|you|agency)|(?:we|client)\s+(?:will\s+)?provide\s+(?:all\s+)?(?:copy|content|photos|images|text))\b",
-        sentence,
-        flags=re.IGNORECASE,
-    )
+    # 5b. Content responsibility synonyms & definition of done
+    content_match = _CONTENT_RESPONSIBILITY_RE.search(active_sentence)
     if content_match:
+        c_quote = content_match.group(0).strip()
         results.append(
             {
-                "text": f"Content responsibility: {content_match.group(0).strip()}",
+                "text": f"Content responsibility: {c_quote}",
                 "category": "constraints",
                 "status": "confirmed",
-                "quote": content_match.group(0).strip(),
+                "polarity": "required",
+                "quote": c_quote,
                 "source": source,
             }
         )
 
     done_match = re.search(
         r"\b(?:considered\s+done\s+when\s+[^,.!?;]+|definition\s+of\s+done\s*(?:is|:)\s*[^,.!?;]+)",
-        sentence,
+        active_sentence,
         flags=re.IGNORECASE,
     )
     if done_match:
@@ -1378,40 +1765,39 @@ def _classify_sentence_dynamically(
                 "text": f"Definition of done: {done_match.group(0).strip()}",
                 "category": "deliverables",
                 "status": "confirmed",
+                "polarity": "required",
                 "quote": done_match.group(0).strip(),
                 "source": source,
             }
         )
 
     # 6. Objective / core product intent (websites, apps, designs)
+    has_explicit_features = bool(
+        re.search(
+            r"\b(?:checkout|contact\s+form|cart|online\s+ordering|order\s+cakes|order\s+products|menu|report\s+leakage|tank\s+levels|tanker\s+deliveries|alerts|dashboard|export|book\s+appointments|push\s+notifications|authentication|login|payment\s+integration|browse\s+products)\b",
+            active_lower,
+        )
+    )
+    is_functional_sentence = bool(
+        has_explicit_features
+        or has_not_only
+        or re.search(
+            r"\b(?:should\s+be\s+able\s+to|should\s+(?:monitor|track|receive|include|support)|we\s+need\s+login)\b",
+            active_lower,
+        )
+    )
     if re.search(
         r"\b(?:(?:we\s+)?(?:want|need)\s+a[n]?\s+(?:[\w-]+\s+)?(?:website|web\s*site|web\s*portal|app|application|system|platform|logo|brand\s+identity)|(?:build|create|design)\s+a[n]?\b)",
-        lower,
-    ) and not re.search(r"\bpredict\b", lower):
+        active_lower,
+    ) and not re.search(r"\bpredict\b", active_lower):
         non_vague_words = [
             w
-            for w in re.findall(r"[a-zA-Z]+", lower)
+            for w in re.findall(r"[a-zA-Z]+", active_lower)
             if w
             not in {
-                "build",
-                "create",
-                "design",
-                "a",
-                "an",
-                "the",
-                "need",
-                "want",
-                "modern",
-                "quickly",
-                "quick",
-                "simple",
-                "clean",
-                "nice",
-                "fast",
-                "soon",
-                "asap",
-                "with",
-                "interface",
+                "build", "create", "design", "a", "an", "the", "need", "want",
+                "modern", "quickly", "quick", "simple", "clean", "nice", "fast",
+                "soon", "asap", "with", "interface",
             }
         ]
         if len(non_vague_words) <= 2 and any(
@@ -1423,6 +1809,7 @@ def _classify_sentence_dynamically(
                     "text": f"Core deliverable requested ({' '.join(non_vague_words)}), but purpose and audience are unstated",
                     "category": "project_objective",
                     "status": "confirmed",
+                    "polarity": "required",
                     "quote": sentence,
                     "source": source,
                 }
@@ -1430,9 +1817,10 @@ def _classify_sentence_dynamically(
         else:
             results.append(
                 {
-                    "text": f"Project objective: {_summarize_clause(sentence)}",
+                    "text": f"Project objective: {_summarize_clause(active_sentence)}",
                     "category": "project_objective",
                     "status": "confirmed",
+                    "polarity": "required",
                     "quote": sentence,
                     "source": source,
                 }
@@ -1441,19 +1829,25 @@ def _classify_sentence_dynamically(
     # 6b. Explicit platform / hosting / format / brand-guideline statements
     if re.search(
         r"\b(?:ios\s+and\s+android|android|ios|react\s+native|flutter|vercel|netlify|aws|wordpress|shopify|responsive|figma|svg|png|pdf|colou?r\s+palette|typography|brand\s+guidelines)\b",
-        lower,
-    ) and not any(r["category"] in ("technical_requirements", "deliverables") for r in results):
-        is_format_or_design = bool(re.search(r"\b(?:figma|svg|png|pdf|colou?r\s+palette|typography|brand\s+guidelines)\b", lower))
+        active_lower,
+    ) and not any(r["category"] in ("technical_requirements", "deliverables") and r.get("polarity") != "excluded" for r in results):
+        is_format_or_design = bool(re.search(r"\b(?:figma|svg|png|pdf|colou?r\s+palette|typography|brand\s+guidelines)\b", active_lower))
+        plat_match = re.search(
+            r"\b(?:ios\s+and\s+android|android|ios|react\s+native|flutter|vercel|netlify|aws|wordpress|shopify|responsive|figma|svg|png|pdf|colou?r\s+palette|typography|brand\s+guidelines)\b",
+            active_sentence,
+            flags=re.IGNORECASE,
+        )
         results.append(
             {
                 "text": (
-                    f"Design / format specification: {_summarize_clause(sentence)}"
+                    f"Design / format specification: {_summarize_clause(active_sentence)}"
                     if is_format_or_design
-                    else f"Technical / platform specification: {_summarize_clause(sentence)}"
+                    else f"Technical / platform specification: {_summarize_clause(active_sentence)}"
                 ),
                 "category": "deliverables" if is_format_or_design else "technical_requirements",
                 "status": "confirmed",
-                "quote": sentence,
+                "polarity": "required",
+                "quote": sentence if (plat_match is None or len(active_sentence.split()) <= 18) else plat_match.group(0),
                 "source": source,
             }
         )
@@ -1466,25 +1860,22 @@ def _classify_sentence_dynamically(
     ):
         results.append(
             {
-                "text": f"Functional scope: {_summarize_clause(sentence)}",
+                "text": f"Functional scope: {_summarize_clause(active_sentence)}",
                 "category": "functional_requirements",
                 "status": "confirmed",
+                "polarity": "required",
                 "quote": sentence,
                 "source": source,
             }
         )
 
-    # 7b. If sentence had vague terms like "simple interface" / "modern" alongside an objective, flag the vague aspect in unclear
+    # 7b. Vague wording alongside concrete objective
     if any(
-        re.search(r"\b" + re.escape(t) + r"\b", lower)
+        re.search(r"\b" + re.escape(t) + r"\b", active_lower)
         for t in ("modern", "simple", "clean", "nice", "user-friendly", "easy to use", "scalable", "high performance")
     ) and not any(r["status"] == "unclear" for r in results):
         matched_vague = next(
-            (
-                t
-                for t in VAGUE_LEXICON
-                if re.search(r"\b" + re.escape(t) + r"\b", lower)
-            ),
+            (t for t in VAGUE_LEXICON if re.search(r"\b" + re.escape(t) + r"\b", active_lower)),
             None,
         )
         if matched_vague:
@@ -1494,6 +1885,7 @@ def _classify_sentence_dynamically(
                     "text": f'Subjective requirement ("{matched_vague}") lacks measurable criteria: {_summarize_clause(sentence)}',
                     "category": "constraints",
                     "status": "unclear",
+                    "polarity": "uncertain",
                     "quote": sentence,
                     "source": source,
                     "question": q,
@@ -1502,10 +1894,10 @@ def _classify_sentence_dynamically(
                 }
             )
 
-    # 8. Visual design preferences (e.g. "I like blue colour and mountains.") vs irrelevant chatter
+    # 8. Visual design preferences vs irrelevant chatter
     visual_pref_match = re.search(
         r"\b(?:(?:emerald|navy|royal|sky|light|dark|pastel|warm|cool|bright)?\s*(?:blue|red|green|purple|pink|gold|black|white|orange|yellow|teal|beige|brown|grey|gray|monochrome|earth\s+tones)\s+colou?rs?|colou?r\s+(?:theme|scheme|palette)\s+(?:is\s+)?[a-z]+|dark\s+theme|light\s+theme|minimalist\s+(?:style|look))\b",
-        sentence,
+        active_sentence,
         flags=re.IGNORECASE,
     )
     if not results and visual_pref_match:
@@ -1515,6 +1907,7 @@ def _classify_sentence_dynamically(
                 "text": f"Design preference noted: {pref_quote}",
                 "category": "constraints",
                 "status": "confirmed",
+                "polarity": "required",
                 "quote": pref_quote,
                 "source": source,
             }
@@ -1522,32 +1915,27 @@ def _classify_sentence_dynamically(
         return results
 
     # 9. Remaining context sentences: ONLY classify if relevant to software/project scope
-    # Never promote irrelevant chatter (e.g. "I like pizza and mountains") into requirements!
     has_domain_signal = bool(
         re.search(
             r"\b(?:website|site|page|pages|app|application|design|logo|brand|dashboard|portal|user|users|customer|customers|admin|client|data|report|reports|login|auth|authentication|payment|payments|cart|checkout|order|orders|search|filter|form|api|database|host|hosting|server|deploy|mobile|desktop|notification|alerts?|email|sms|support|manage|track|view|create|edit|delete|upload|download|export|import|schedule|book|integrate|sensor|water|inventory|facing|problems?|challenges?|depends\s+on|our\s+community)\b",
-            lower,
+            active_lower,
         )
     )
-    if not results and len(sentence.split()) >= 4 and has_domain_signal:
-        has_vague = any(
-            re.search(r"\b" + re.escape(t) + r"\b", lower) for t in VAGUE_LEXICON
-        )
+    if not results and len(active_sentence.split()) >= 4 and has_domain_signal:
+        has_vague = any(re.search(r"\b" + re.escape(t) + r"\b", active_lower) for t in VAGUE_LEXICON)
         is_background = bool(
-            re.search(
-                r"\b(?:facing|problems?|challenges?|depends\s+on|currently|background|our\s+community)\b",
-                lower,
-            )
+            re.search(r"\b(?:facing|problems?|challenges?|depends\s+on|currently|background|our\s+community)\b", active_lower)
         )
         category = "project_objective" if is_background else "functional_requirements"
         results.append(
             {
-                "text": _summarize_clause(sentence),
+                "text": _summarize_clause(active_sentence),
                 "category": category,
                 "status": "unclear" if has_vague else "confirmed",
+                "polarity": "uncertain" if has_vague else "required",
                 "quote": sentence,
                 "source": source,
-                "question": f'Please clarify the specific acceptance criteria for: "{_summarize_clause(sentence)}".'
+                "question": f'Please clarify the specific acceptance criteria for: "{_summarize_clause(active_sentence)}".'
                 if has_vague
                 else None,
                 "priority": "can_wait" if has_vague else None,
@@ -1564,22 +1952,31 @@ def extract_requirements_by_rules(
     request_text: str,
     client_reply: str | None = None,
     contradictions: list[ContradictionItem] | None = None,
+    superseded_quotes: set[str] | None = None,
 ) -> list[RequirementItem]:
     """Run transparent rule-based extraction across original text and optional client reply."""
     raw_items: list[dict] = []
 
     for span in split_sentences_with_offsets(request_text):
-        raw_items.extend(_classify_sentence_dynamically(span.text, source="original"))
+        raw_items.extend(
+            _classify_sentence_dynamically(
+                span.text, source="original", superseded_quotes=superseded_quotes
+            )
+        )
 
     if client_reply and client_reply.strip():
         for span in split_sentences_with_offsets(client_reply):
-            raw_items.extend(_classify_sentence_dynamically(span.text, source="reply"))
+            raw_items.extend(
+                _classify_sentence_dynamically(
+                    span.text, source="reply", superseded_quotes=superseded_quotes
+                )
+            )
 
-    # Deduplicate by (category, text)
-    seen: set[tuple[str, str]] = set()
+    seen: set[tuple[str, str, str]] = set()
     items: list[RequirementItem] = []
     for item_data in raw_items:
-        key = (item_data["category"], item_data["text"].lower())
+        polarity: RequirementPolarity = item_data.get("polarity", "required")
+        key = (item_data["category"], item_data["text"].lower(), polarity)
         if key in seen:
             continue
         seen.add(key)
@@ -1589,6 +1986,7 @@ def extract_requirements_by_rules(
                 text=item_data["text"],
                 category=item_data["category"],
                 status=item_data["status"],
+                polarity=polarity,
                 quote=item_data.get("quote"),
                 source=item_data.get("source"),
                 question=item_data.get("question"),
@@ -1670,6 +2068,7 @@ def evaluate_project_checklist(
     items: list[RequirementItem],
     client_reply: str | None = None,
     contradictions: list[ContradictionItem] | None = None,
+    superseded_quotes: set[str] | None = None,
 ) -> list[ChecklistItem]:
     """Evaluate the 10-item checklist for website | app | design (or generic 10 categories for other)."""
     specs = get_checklist_specs(project_type)
@@ -1717,17 +2116,25 @@ def evaluate_project_checklist(
         return generic_list
 
     checklist: list[ChecklistItem] = []
+    sup_set = {q.strip().lower() for q in (superseded_quotes or set()) if q.strip()}
 
-    def search_pattern(pat: str) -> tuple[int, int, str, EvidenceSource] | None:
-        # Search reply first for updates, or original first? Actually original then reply,
-        # or if reply has explicit match, prefer confirmed match from either source.
-        m_orig = re.search(pat, original_request, flags=re.IGNORECASE)
-        if m_orig:
-            return m_orig.start(), m_orig.end(), original_request[m_orig.start() : m_orig.end()], "original"
+    def search_pattern(pat: str, skip_negated: bool = True) -> tuple[int, int, str, EvidenceSource] | None:
+        candidates: list[tuple[EvidenceSource, str]] = []
+        # Prefer newest non-superseded reply evidence when corrections superseded original, else original then reply
         if client_reply:
-            m_rep = re.search(pat, client_reply, flags=re.IGNORECASE)
-            if m_rep:
-                return m_rep.start(), m_rep.end(), client_reply[m_rep.start() : m_rep.end()], "reply"
+            candidates.append(("reply", client_reply))
+        candidates.insert(0, ("original", original_request))
+
+        for src, body in candidates:
+            for match in re.finditer(pat, body, flags=re.IGNORECASE):
+                matched_text = body[match.start() : match.end()]
+                if matched_text.strip().lower() in sup_set:
+                    continue
+                if re.search(rf"\binstead\s+of\s+{re.escape(matched_text)}", body, flags=re.IGNORECASE):
+                    continue
+                if skip_negated and _is_span_negated(body, match.start(), match.end()):
+                    continue
+                return match.start(), match.end(), matched_text, src
         return None
 
     for spec in specs:
@@ -1784,10 +2191,40 @@ def evaluate_project_checklist(
 
         if not matched_confirmed and not matched_unclear:
             for pat in spec.unclear_patterns:
-                hit = search_pattern(pat)
+                hit = search_pattern(pat, skip_negated=False)
                 if hit:
                     matched_unclear = hit
                     break
+
+        # If client explicitly excluded this requirement (e.g. "We do not want user login"), resolve login_authentication cleanly
+        if not matched_confirmed and not matched_unclear and spec.key == "login_authentication":
+            excluded_login = next(
+                (
+                    i
+                    for i in items
+                    if i.polarity == "excluded"
+                    and i.quote
+                    and any(k in i.text.lower() for k in ("login", "auth", "registration", "account"))
+                ),
+                None,
+            )
+            if excluded_login and excluded_login.quote and excluded_login.start is not None and excluded_login.end is not None:
+                checklist.append(
+                    ChecklistItem(
+                        key=spec.key,
+                        label=spec.label,
+                        project_type=project_type,
+                        status="confirmed",
+                        summary=f"Explicitly excluded by client: {excluded_login.text}",
+                        quote=excluded_login.quote,
+                        start=excluded_login.start,
+                        end=excluded_login.end,
+                        source=excluded_login.source or "original",
+                        question=None,
+                        priority=spec.priority,
+                    )
+                )
+                continue
 
         if matched_confirmed:
             start, end, quote, src = matched_confirmed

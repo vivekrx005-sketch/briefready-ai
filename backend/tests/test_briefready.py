@@ -999,3 +999,463 @@ def test_explicit_conflict_resolution_updates_confirmed_readiness_and_risks() ->
     dl_chk = next(c for c in d2["checklist"] if c["key"] == "deadline")
     assert dl_chk["status"] == "confirmed"
     assert "20 January 2027" in (dl_chk["quote"] or "")
+
+
+# =====================================================================
+# ROUND 3 COMPETITION REGRESSION SUITE (SCENARIOS 01 - 30+)
+# =====================================================================
+
+
+def _recalc_edited_claim(original_request: str, edited_text: str, client_reply: str | None = None) -> dict:
+    init = client.post(
+        "/analyze",
+        json={"request_text": original_request, "provider": "demo"},
+    ).json()
+    target = dict(init["items"][0])
+    target["text"] = edited_text
+    target["manually_edited"] = True
+    target["original_text"] = init["items"][0]["text"]
+    resp = client.post(
+        "/brief/recalculate",
+        json={
+            "original_request": original_request,
+            "client_reply": client_reply,
+            "project_type": init["project_type"],
+            "items": [target] + init["items"][1:],
+            "contradictions": init["contradictions"],
+            "vague_phrases": init["vague_phrases"],
+        },
+    )
+    assert resp.status_code == 200
+    return {"initial": init, "recalculated": resp.json()}
+
+
+def test_reg_01_unsupported_audience_manually_added_is_rejected() -> None:
+    """Scenario 01: Manually editing item to unsupported audience rejects claim and excludes from Confirmed Scope."""
+    res = _recalc_edited_claim(
+        "We need a website for our bakery.",
+        "Target users: 800 university students",
+    )
+    r = res["recalculated"]
+    edited = r["items"][0]
+    assert edited["verification_state"] == "rejected"
+    assert edited["status"] == "unclear"
+    assert edited["rejection_reason"]
+    assert r["trust_report"]["rejected_claims_count"] >= 1
+    assert r["trust_report"]["unsupported_edits_count"] >= 1
+    assert r["readiness"]["score"] <= res["initial"]["readiness"]["score"]
+    assert not any("800 university students" in line for line in r["final_brief"]["confirmed_scope"])
+
+
+def test_reg_02_unsupported_budget_manually_added_is_rejected() -> None:
+    """Scenario 02: Unsupported manually added currency/budget is rejected."""
+    res = _recalc_edited_claim(
+        "Build a website for my bakery.",
+        "Budget: ₹95,000",
+    )
+    edited = res["recalculated"]["items"][0]
+    assert edited["verification_state"] == "rejected"
+    assert edited["status"] != "confirmed"
+
+
+def test_reg_03_unsupported_deadline_manually_added_is_rejected() -> None:
+    """Scenario 03: Unsupported manually added deadline date is rejected."""
+    res = _recalc_edited_claim(
+        "Build a website for my bakery.",
+        "Deadline: 31 December 2028",
+    )
+    edited = res["recalculated"]["items"][0]
+    assert edited["verification_state"] == "rejected"
+    assert edited["status"] != "confirmed"
+
+
+def test_reg_04_unsupported_platform_manually_added_is_rejected() -> None:
+    """Scenario 04: Unsupported manually added platform claim is rejected."""
+    res = _recalc_edited_claim(
+        "Build a website for my bakery.",
+        "Platforms: Native iOS and Android offline mobile app",
+    )
+    edited = res["recalculated"]["items"][0]
+    assert edited["verification_state"] == "rejected"
+    assert edited["status"] != "confirmed"
+
+
+def test_reg_05_changed_numeric_quantity_with_old_quote_is_rejected() -> None:
+    """Scenario 05: Editing '5 pages' into '25 pages' while retaining old quote fails numeric check."""
+    res = _recalc_edited_claim(
+        "Build a 5-page bakery website.",
+        "Website must include 25 pages.",
+    )
+    edited = res["recalculated"]["items"][0]
+    assert edited["verification_state"] == "rejected"
+    assert edited["status"] == "unclear"
+
+
+def test_reg_06_positive_claim_supported_by_negative_evidence_is_rejected() -> None:
+    """Scenario 06: Positive claim paired with negative client quote fails polarity verification."""
+    orig = "Build a bakery website. We do not want online payments."
+    init = client.post("/analyze", json={"request_text": orig, "provider": "demo"}).json()
+    bad_item = {
+        "id": "edited-pos-neg",
+        "text": "Required feature: Online payments integration",
+        "category": "features",
+        "status": "confirmed",
+        "polarity": "required",
+        "quote": "We do not want online payments.",
+        "start": orig.index("We do not want online payments."),
+        "end": orig.index("We do not want online payments.") + len("We do not want online payments."),
+        "source": "original",
+        "manually_edited": True,
+        "original_text": "Online payments excluded",
+    }
+    resp = client.post(
+        "/brief/recalculate",
+        json={
+            "original_request": orig,
+            "project_type": init["project_type"],
+            "items": [bad_item],
+            "contradictions": [],
+            "vague_phrases": [],
+        },
+    ).json()
+    assert resp["items"][0]["verification_state"] == "rejected"
+    assert resp["items"][0]["status"] != "confirmed"
+
+
+def test_reg_07_08_explicitly_excluded_payments_and_login() -> None:
+    """Scenarios 07 & 08: Excluded payments/login appear as out-of-scope exclusions, never required deliverables."""
+    text = "We need a website for our bakery. We do not want online payments or user login. The budget is ₹30,000."
+    data = client.post("/analyze", json={"request_text": text, "provider": "demo"}).json()
+
+    excluded = [i for i in data["items"] if i.get("polarity") == "excluded"]
+    assert len(excluded) >= 1
+    assert any(
+        "payment" in i["text"].lower() or "login" in i["text"].lower()
+        for i in excluded
+    )
+    # Must NOT produce required login/payment items or tasks
+    required_login_or_pay = [
+        i
+        for i in data["items"]
+        if i["status"] == "confirmed"
+        and i.get("polarity", "required") == "required"
+        and ("login" in i["text"].lower() or "online payments" in i["text"].lower())
+    ]
+    assert required_login_or_pay == []
+    assert any(
+        "payment" in line.lower() or "login" in line.lower()
+        for line in data["final_brief"]["confirmed_exclusions"]
+    )
+
+
+def test_reg_09_login_required_but_payments_excluded() -> None:
+    """Scenario 09: Clause-level negation separates 'We need login but no online payments.'"""
+    text = "Build a website for our bakery. We need login but no online payments."
+    data = client.post("/analyze", json={"request_text": text, "provider": "demo"}).json()
+    login_items = [i for i in data["items"] if "login" in i["text"].lower()]
+    pay_items = [i for i in data["items"] if "payment" in i["text"].lower()]
+    assert any(i.get("polarity") == "required" and i["status"] == "confirmed" for i in login_items)
+    assert any(i.get("polarity") == "excluded" for i in pay_items)
+
+
+def test_reg_10_ios_required_and_android_excluded() -> None:
+    """Scenario 10: 'No Android app, only iOS' keeps iOS required and Android excluded."""
+    text = "Build a bakery ordering mobile app. No Android app, only iOS."
+    data = client.post("/analyze", json={"request_text": text, "provider": "demo"}).json()
+    assert data["project_type"] == "app"
+    ios_items = [i for i in data["items"] if "ios" in i["text"].lower()]
+    android_items = [i for i in data["items"] if "android" in i["text"].lower()]
+    assert any(i.get("polarity") == "required" for i in ios_items)
+    assert any(i.get("polarity") == "excluded" for i in android_items)
+
+
+def test_reg_11_uncertain_login_requirement() -> None:
+    """Scenario 11: 'We have not decided whether login is needed.' marks login uncertain/unclear."""
+    text = "Build a website for our bakery. We have not decided whether login is needed."
+    data = client.post("/analyze", json={"request_text": text, "provider": "demo"}).json()
+    uncertain = [
+        i
+        for i in data["items"]
+        if "login" in i["text"].lower()
+        and (i.get("polarity") == "uncertain" or i["status"] == "unclear")
+    ]
+    assert len(uncertain) >= 1
+    assert not any(
+        i["status"] == "confirmed" and i.get("polarity") == "required" and "login" in i["text"].lower()
+        for i in data["items"]
+    )
+
+
+def test_reg_12_optional_future_feature_and_negated_project_type() -> None:
+    """Scenario 12 + mixed signals: Optional future phase vs negated website."""
+    text1 = "Build a website for my bakery. We don't need login now, but may add it later."
+    d1 = client.post("/analyze", json={"request_text": text1, "provider": "demo"}).json()
+    assert any(i.get("polarity") == "optional_future" for i in d1["items"])
+
+    text2 = "We do not want a website. We need a mobile app for bakery deliveries."
+    d2 = client.post("/analyze", json={"request_text": text2, "provider": "demo"}).json()
+    assert d2["project_type"] == "app"
+
+    text3 = "Build an e-commerce app. Not only login but also payment integration is required."
+    d3 = client.post("/analyze", json={"request_text": text3, "provider": "demo"}).json()
+    required_conf = [i["text"].lower() for i in d3["items"] if i["status"] == "confirmed" and i.get("polarity") == "required"]
+    assert any("login" in t or "payment" in t for t in required_conf)
+
+
+def test_reg_13_bakery_business_vs_missing_target_audience() -> None:
+    """Scenario 13: 'Build a website for my bakery.' keeps target audience Missing."""
+    data = client.post(
+        "/analyze",
+        json={"request_text": "Build a website for my bakery.", "provider": "demo"},
+    ).json()
+    assert data["project_type"] == "website"
+    audience_chk = next(c for c in data["checklist"] if c["key"] == "target_audience")
+    assert audience_chk["status"] == "missing"
+    assert not any(
+        i["category"] == "target_users" and i["status"] == "confirmed"
+        for i in data["items"]
+    )
+
+
+def test_reg_14_explicitly_identified_local_customers_audience() -> None:
+    """Scenario 14: Explicitly specifying 'so local customers can order cakes' confirms target audience."""
+    data = client.post(
+        "/analyze",
+        json={
+            "request_text": "Build a website for my bakery so local customers can order cakes.",
+            "provider": "demo",
+        },
+    ).json()
+    audience_chk = next(c for c in data["checklist"] if c["key"] == "target_audience")
+    assert audience_chk["status"] == "confirmed"
+    assert "local customers" in (audience_chk["quote"] or "").lower()
+
+
+def test_reg_15_16_17_multiple_replies_content_synonyms_and_partial_resolution() -> None:
+    """Scenarios 15, 16 & 17: Consecutive replies, all 6 content synonyms, and partial checklist resolution."""
+    orig = "Build a website for my bakery."
+    r1 = client.post(
+        "/analyze/reply",
+        json={
+            "original_request": orig,
+            "client_reply": "The website should have five pages and must be completed by 20 January 2027.",
+            "provider": "demo",
+        },
+    ).json()
+    r2_text = (
+        "The website should have five pages and must be completed by 20 January 2027.\n\n"
+        "Our budget is ₹75,000. We will provide all website text and photos."
+    )
+    r2 = client.post(
+        "/analyze/reply",
+        json={
+            "original_request": orig,
+            "client_reply": r2_text,
+            "previous_reply": "The website should have five pages and must be completed by 20 January 2027.",
+            "reply_history": r1["reply_history"],
+            "previous_readiness_score": r1["after_score"],
+            "provider": "demo",
+        },
+    ).json()
+
+    assert len(r2["reply_history"]) >= 2
+    chk = {c["key"]: c["status"] for c in r2["analysis"]["checklist"]}
+    assert chk["number_of_pages"] == "confirmed"
+    assert chk["deadline"] == "confirmed"
+    assert chk["content_responsibility"] == "confirmed"
+    assert chk["design_preferences"] == "missing"  # partial resolution keeps unanswered items missing
+    assert not any("content" in q["category"].lower() for q in r2["analysis"]["questions"])
+
+    synonyms = [
+        "We will provide the content.",
+        "Our team will supply images.",
+        "I'll send you the website copy.",
+        "All photos and text will be provided by us.",
+        "The client will handle content.",
+        "We already have the written material.",
+    ]
+    for phrase in synonyms:
+        syn_res = client.post(
+            "/analyze/reply",
+            json={"original_request": orig, "client_reply": phrase, "provider": "demo"},
+        ).json()
+        syn_chk = next(
+            c for c in syn_res["analysis"]["checklist"] if c["key"] == "content_responsibility"
+        )
+        assert syn_chk["status"] == "confirmed", f"Content synonym failed: {phrase}"
+
+
+def test_reg_18_explicit_budget_correction_supersedes_without_conflict() -> None:
+    """Scenario 18: Explicit correction updates budget cleanly and preserves old value as superseded."""
+    orig = "Build a website for my bakery. The budget is ₹30,000."
+    reply = "Correction: our final approved budget is ₹45,000 instead of ₹30,000."
+    res = client.post(
+        "/analyze/reply",
+        json={"original_request": orig, "client_reply": reply, "provider": "demo"},
+    ).json()
+
+    assert len(res["superseded_requirements"]) >= 1
+    assert any("30,000" in s["previous_quote"] and "45,000" in s["new_quote"] for s in res["superseded_requirements"])
+    assert not any("budget" in c["title"].lower() for c in res["analysis"]["contradictions"])
+    assert any(
+        i["status"] == "confirmed" and "45,000" in i["text"]
+        for i in res["analysis"]["items"]
+    )
+
+
+def test_reg_19_ambiguous_conflicting_budgets_flag_contradiction() -> None:
+    """Scenario 19: Unexplained budget change flags a contradiction without overwriting."""
+    orig = "Build a website for my bakery. The budget is ₹30,000."
+    reply = "Our budget is ₹45,000."
+    res = client.post(
+        "/analyze/reply",
+        json={"original_request": orig, "client_reply": reply, "provider": "demo"},
+    ).json()
+
+    assert any("budget" in c["title"].lower() for c in res["analysis"]["contradictions"])
+    assert not any(
+        i["status"] == "confirmed" and "45,000" in i["text"]
+        for i in res["analysis"]["items"]
+    )
+
+
+def test_reg_20_superseded_deadline_via_explicit_correction() -> None:
+    """Scenario 20: Explicit deadline correction supersedes old date cleanly."""
+    orig = "Build a bakery website. Deadline: 20 January 2027."
+    reply = "Correction: updated deadline is 15 March 2027 instead of 20 January 2027."
+    res = client.post(
+        "/analyze/reply",
+        json={"original_request": orig, "client_reply": reply, "provider": "demo"},
+    ).json()
+
+    assert any("20 January 2027" in s["previous_quote"] and "15 March 2027" in s["new_quote"] for s in res["superseded_requirements"])
+    dl_chk = next(c for c in res["analysis"]["checklist"] if c["key"] == "deadline")
+    assert dl_chk["status"] == "confirmed"
+    assert "15 March 2027" in (dl_chk["quote"] or "")
+
+
+def test_reg_21_22_duplicate_reply_and_repeated_evidence_text() -> None:
+    """Scenarios 21 & 22: Duplicate/repeated text maintains accurate offsets & zero duplicated items."""
+    orig = "Build a bakery website for local customers."
+    reply = "Five pages needed. Five pages needed."
+    res = client.post(
+        "/analyze/reply",
+        json={
+            "original_request": orig,
+            "client_reply": reply,
+            "previous_reply": "Five pages needed.",
+            "provider": "demo",
+        },
+    ).json()
+    for item in res["analysis"]["items"]:
+        if item["status"] == "confirmed" and item.get("quote") and item["start"] is not None:
+            src_text = orig if item.get("source") == "original" else reply
+            assert src_text[item["start"]:item["end"]] == item["quote"]
+
+
+def test_reg_23_24_manual_type_override_and_clean_subsequent_project() -> None:
+    """Scenarios 23 & 24: Type switch updates checklist without leaking unrelated categories or prior briefs."""
+    orig = "Build something for my business with a clean layout."
+    switched = client.post(
+        "/project-type/checklist",
+        json={"request_text": orig, "project_type": "app", "provider": "demo"},
+    ).json()
+    assert switched["project_type"] == "app"
+    keys = {c["key"] for c in switched["checklist"]}
+    assert "platform" in keys
+    assert "number_of_pages" not in keys
+
+    fresh = client.post(
+        "/analyze",
+        json={"request_text": "Create a modern brand identity logo and colour palette.", "provider": "demo"},
+    ).json()
+    assert fresh["project_type"] == "design"
+    assert not any("bakery" in i["text"].lower() for i in fresh["items"])
+
+
+def test_reg_25_26_empty_claims_trust_state_and_blocked_unverified_confirmed_move() -> None:
+    """Scenarios 25 & 26: Zero-claim Trust Report avoids fake 100%, and unsupported moves to Confirmed fail."""
+    empty_recalc = client.post(
+        "/brief/recalculate",
+        json={
+            "original_request": "Build a website for my bakery.",
+            "project_type": "website",
+            "items": [],
+            "contradictions": [],
+            "vague_phrases": [],
+        },
+    ).json()
+    assert empty_recalc["trust_report"]["total_claims_checked"] == 0
+    assert empty_recalc["trust_report"]["verification_rate"] == 0.0
+    assert "no claims" in (empty_recalc["trust_report"].get("status_message") or "").lower()
+
+    fake_move = client.post(
+        "/brief/recalculate",
+        json={
+            "original_request": "Build a website for my bakery.",
+            "project_type": "website",
+            "items": [
+                {
+                    "id": "fake-conf",
+                    "text": "Target users: 500 corporate enterprise admins",
+                    "category": "target_users",
+                    "status": "confirmed",
+                    "quote": None,
+                    "start": None,
+                    "end": None,
+                }
+            ],
+            "contradictions": [],
+            "vague_phrases": [],
+        },
+    ).json()
+    assert fake_move["items"][0]["status"] != "confirmed"
+
+
+def test_reg_27_28_29_30_revalidation_exports_and_budget_conflict_resolution() -> None:
+    """Scenarios 27-30: Restored edit revalidation, synchronized final_brief export fields, and conflict resolution."""
+    orig = "Build a website for my bakery. The budget is ₹30,000."
+    reply = "Our budget is ₹45,000. We do not want online payments."
+    rep = client.post(
+        "/analyze/reply",
+        json={"original_request": orig, "client_reply": reply, "provider": "demo"},
+    ).json()
+    analysis = rep["analysis"]
+    budget_conflict = next(c for c in analysis["contradictions"] if "budget" in c["title"].lower())
+
+    resolved = client.post(
+        "/brief/resolve-conflict",
+        json={
+            "original_request": orig,
+            "client_reply": reply,
+            "project_type": analysis["project_type"],
+            "items": analysis["items"],
+            "contradictions": analysis["contradictions"],
+            "vague_phrases": analysis["vague_phrases"],
+            "conflict_id": budget_conflict["id"],
+            "chosen_side": "new",
+        },
+    ).json()
+    assert "45,000" in resolved["chosen_answer"]
+    assert resolved["trust_report"]["contradictions_count"] == 0
+    assert resolved["readiness"]["score"] >= analysis["readiness"]["score"]
+    assert any("payment" in line.lower() for line in resolved["final_brief"]["confirmed_exclusions"])
+
+    # Scenario 27/29: simulate reopening an edited brief with an unsupported edit
+    bad_edit = dict(resolved["items"][0])
+    bad_edit["text"] = "Target users: 800 university students"
+    bad_edit["manually_edited"] = True
+    bad_edit["original_text"] = resolved["items"][0]["text"]
+    reopened = client.post(
+        "/brief/recalculate",
+        json={
+            "original_request": orig,
+            "client_reply": reply,
+            "project_type": "website",
+            "items": [bad_edit] + resolved["items"][1:],
+            "contradictions": resolved["contradictions"],
+            "vague_phrases": analysis["vague_phrases"],
+        },
+    ).json()
+    assert reopened["items"][0]["verification_state"] == "rejected"
+    assert not any("800 university students" in line for line in reopened["final_brief"]["confirmed_scope"])

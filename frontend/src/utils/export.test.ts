@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { formatClientQuestions, formatFullBrief } from './export';
+import {
+  buildBriefPdfDocument,
+  formatClientQuestions,
+  formatFullBrief,
+  sanitizePdfText,
+} from './export';
 import { DEFAULT_THEME_ID, isValidThemeId, THEMES } from './vibes';
 import {
   ClientQuestionItem,
@@ -8,6 +13,7 @@ import {
   DeliverableItem,
   FinalBriefDraft,
   ReadinessBreakdown,
+  SupersededItem,
 } from '../types/brief';
 
 describe('BriefReady export and theme utilities', () => {
@@ -143,5 +149,85 @@ describe('BriefReady export and theme utilities', () => {
     expect(THEMES['solar-flare'].swatches.bg).toBe('#210D19');
     expect(isValidThemeId('cyber-mint')).toBe(true);
     expect(isValidThemeId('invalid')).toBe(false);
+  });
+
+  it('includes confirmed_exclusions and supersededItems in markdown export and sanitizes Unicode for PDF', async () => {
+    const draft: FinalBriefDraft = {
+      project_overview: 'Bakery marketing website',
+      objectives: ['Showcase bakery menu'],
+      confirmed_scope: ['Five pages ("five pages")'],
+      confirmed_exclusions: ['Online payments excluded ("We do not want online payments")'],
+      unclear_requirements: [],
+      missing_information: [],
+      technical_constraints: [],
+      budget_and_timeline: ['Approved budget: ₹75,000 ("budget is ₹75,000")'],
+      client_questions: [],
+      assumptions_requiring_approval: [],
+      deliverables_checklist: ['[ ] Five-page website'],
+    };
+
+    const readiness: ReadinessBreakdown = {
+      score: 78,
+      confirmed_count: 3,
+      unclear_count: 0,
+      missing_count: 1,
+      blocking_question_count: 1,
+      risk_count: 1,
+      missing_critical: ['Target audience'],
+      unresolved_ambiguities: [],
+      explanation: 'Clear exclusions recorded.',
+      disclaimer: 'Verified evidence only.',
+    };
+
+    const supersededItems: SupersededItem[] = [
+      {
+        category: 'budget',
+        previous_text: 'Budget: ₹30,000',
+        previous_quote: 'The budget is ₹30,000.',
+        previous_source: 'original',
+        new_value: 'Budget: ₹75,000',
+        new_quote: 'Correction: our final approved budget is ₹75,000.',
+        new_source: 'reply',
+        reason: 'Explicit client correction',
+      },
+    ];
+
+    const md = formatFullBrief(draft, readiness, [], {}, 'markdown', {
+      projectType: 'website',
+      originalRequest: 'Build a website for my bakery.',
+      supersededItems,
+    });
+
+    expect(md).toContain('## Confirmed Exclusions (Out of Scope)');
+    expect(md).toContain('Online payments excluded');
+    expect(md).toContain('## Superseded Corrections');
+    expect(md).toContain(
+      '"The budget is ₹30,000." -> "Correction: our final approved budget is ₹75,000."'
+    );
+
+    expect(sanitizePdfText('Budget: ₹75,000 — 42% → 78% “ok”')).toBe(
+      'Budget: INR 75,000 -- 42% -> 78% "ok"'
+    );
+
+    const longRequirements = Array.from({ length: 24 }, (_, idx) =>
+      `Requirement ${idx + 1}: Long verified scope detail for bakery ordering workflow with ₹75,000 budget and explicit quote reference #${idx + 1}.`
+    );
+    const pdfDoc = await buildBriefPdfDocument(
+      { ...draft, confirmed_scope: longRequirements },
+      readiness,
+      [],
+      {},
+      {
+        projectType: 'website',
+        originalRequest: 'Build a website for my bakery.',
+        supersededItems,
+      }
+    );
+
+    const rawPdfString = pdfDoc.output('datauristring');
+    const decodedPdfBytes = atob(rawPdfString.split(',')[1] ?? '');
+    expect(decodedPdfBytes.startsWith('%PDF-')).toBe(true);
+    expect(pdfDoc.getNumberOfPages()).toBeGreaterThanOrEqual(2);
+    expect(decodedPdfBytes).toContain('INR 75,000');
   });
 });

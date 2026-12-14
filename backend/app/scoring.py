@@ -133,6 +133,10 @@ def build_deliverables(items: list[RequirementItem]) -> list[DeliverableItem]:
             continue
         if item.status == "missing":
             continue
+        if getattr(item, "polarity", "required") in ("excluded", "optional_future"):
+            continue
+        if getattr(item, "verification_state", "") in ("rejected", "superseded", "user_approved"):
+            continue
         label = _clean_deliverable_label(item.text)
         key = label.lower()
         if not label or key in seen:
@@ -183,7 +187,13 @@ def compute_readiness(
     checklist: list[ChecklistItem] | None = None,
 ) -> ReadinessBreakdown:
     """Calculate transparent 0–100 readiness score from real extraction & checklist metrics."""
-    confirmed = [i for i in items if i.status == "confirmed"]
+    confirmed = [
+        i
+        for i in items
+        if i.status == "confirmed"
+        and getattr(i, "verification_state", "client_verified")
+        not in ("rejected", "superseded", "user_approved")
+    ]
     unclear = [i for i in items if i.status == "unclear"]
     missing = [i for i in items if i.status == "missing"]
     blocking_q = [q for q in questions if q.priority == "blocking"]
@@ -263,14 +273,29 @@ def build_final_brief(
     deliverables: list[DeliverableItem],
     project_type: str,
 ) -> FinalBriefDraft:
-    """Assemble the 10-section structured brief without disguising assumptions as facts."""
-    confirmed = [i for i in items if i.status == "confirmed"]
+    """Assemble the structured brief without disguising assumptions or unsupported edits as client facts."""
+    confirmed = [
+        i
+        for i in items
+        if i.status == "confirmed"
+        and getattr(i, "verification_state", "client_verified")
+        not in ("rejected", "superseded", "user_approved")
+    ]
+    confirmed_required = [
+        i for i in confirmed if getattr(i, "polarity", "required") != "excluded"
+    ]
+    confirmed_exclusions = [
+        i for i in confirmed if getattr(i, "polarity", "required") == "excluded"
+    ]
+    user_approved_items = [
+        i for i in items if getattr(i, "verification_state", "") == "user_approved"
+    ]
     unclear = [i for i in items if i.status == "unclear"]
     missing = [i for i in items if i.status == "missing"]
 
     objectives = [
         f'{i.text} (Quote: "{i.quote}")' if i.quote else i.text
-        for i in confirmed
+        for i in confirmed_required
         if i.category in ("project_objective", "target_users")
     ]
     overview = (
@@ -281,10 +306,20 @@ def build_final_brief(
 
     confirmed_scope = [
         f'{i.text} — Evidence ({i.source or "original"}): "{i.quote}"' if i.quote else i.text
-        for i in confirmed
+        for i in confirmed_required
+    ]
+    exclusion_lines = [
+        f'{i.text} — Evidence ({i.source or "original"}): "{i.quote}"' if i.quote else i.text
+        for i in confirmed_exclusions
     ]
     unclear_requirements = [
-        f'{i.text} — Quote: "{i.quote}"' if i.quote else i.text
+        (
+            f'[REJECTED / UNSUPPORTED] {i.text} ({i.rejection_reason})'
+            if getattr(i, "verification_state", "") == "rejected" and i.rejection_reason
+            else f'{i.text} — Quote: "{i.quote}"'
+            if i.quote
+            else i.text
+        )
         for i in unclear
     ]
     missing_information = [i.text for i in missing]
@@ -294,11 +329,13 @@ def build_final_brief(
         for i in items
         if i.category in ("technical_requirements", "constraints", "integrations")
         and i.status != "missing"
+        and getattr(i, "verification_state", "") != "rejected"
     ]
     budget_and_timeline = [
         f'[{i.status.upper()}] {i.text}' + (f' (Quote: "{i.quote}")' if i.quote else "")
         for i in items
         if i.category in ("budget", "timeline")
+        and getattr(i, "verification_state", "") != "rejected"
     ]
     client_questions = [
         f'[{"BLOCKING" if q.priority == "blocking" else "CAN WAIT"}] {q.question}'
@@ -308,6 +345,8 @@ def build_final_brief(
         f"Assumption (not confirmed): {i.suggested_default} [for {i.category.replace('_', ' ')}]"
         for i in items
         if i.suggested_default
+    ] + [
+        f"[USER APPROVED - Not Client Verified] {i.text}" for i in user_approved_items
     ]
     deliverables_checklist = [
         f"[{d.status.replace('_', ' ').upper()}] {d.label}" for d in deliverables
@@ -317,6 +356,7 @@ def build_final_brief(
         project_overview=overview,
         objectives=objectives or ["Pending client confirmation of primary objective."],
         confirmed_scope=confirmed_scope or ["No scope items have verified supporting quotes yet."],
+        confirmed_exclusions=exclusion_lines,
         unclear_requirements=unclear_requirements or ["No unclear statements detected."],
         missing_information=missing_information or ["All 10 core brief categories were addressed."],
         technical_constraints=technical_constraints or ["No confirmed technical constraints stated."],
