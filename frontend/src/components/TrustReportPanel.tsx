@@ -251,11 +251,12 @@ export const TrustReportPanel: React.FC<TrustReportPanelProps> = ({
               Live Pipeline Verification
             </span>
             <h3 className="text-base font-bold text-[#181818]">
-              20-Request Automated Trust Benchmark
+              {benchmark ? `${benchmark.total_tests}-Request` : '52-Request'} Automated Trust Benchmark
             </h3>
             <p className="text-xs text-[#62646A]">
-              Executes 20 diverse website, mobile app, design, vague, contradiction, and client-reply
-              requests through the real backend analyzer and evidence validator.
+              Executes {benchmark ? benchmark.total_tests : 52} diverse website, mobile app, design,
+              superseded-correction, negation, contradiction, and client-reply requests through the
+              real backend analyzer and evidence validator.
             </p>
           </div>
 
@@ -282,12 +283,12 @@ export const TrustReportPanel: React.FC<TrustReportPanelProps> = ({
                     d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z"
                   />
                 </svg>
-                Running 20 Tests...
+                Running Benchmark...
               </>
             ) : benchmark ? (
-              'Rerun 20-Request Benchmark'
+              `Rerun ${benchmark.total_tests}-Request Benchmark`
             ) : (
-              'Run 20-Request Benchmark'
+              'Run 52-Request Benchmark'
             )}
           </button>
         </div>
@@ -304,8 +305,8 @@ export const TrustReportPanel: React.FC<TrustReportPanelProps> = ({
 
         {!benchmark && !isRunningBenchmark && !benchmarkError && (
           <div className="rounded-xl border border-dashed border-[#D5D8DC] bg-[#F9FAFB] p-5 text-center text-xs text-slate-500">
-            Click <strong>Run 20-Request Benchmark</strong> to execute all 20 sample requests live on
-            the FastAPI backend and inspect real verification rates and readiness scores.
+            Click <strong>Run 52-Request Benchmark</strong> to execute all 52 sample and regression
+            requests live on the FastAPI backend and inspect real verification rates and readiness scores.
           </div>
         )}
 

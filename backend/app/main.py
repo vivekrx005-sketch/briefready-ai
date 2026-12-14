@@ -171,7 +171,7 @@ def evaluate_deliverable(payload: EvaluateDeliverableRequest) -> EvaluateDeliver
 
 @router.get("/trust-report/samples")
 def list_trust_samples() -> list[dict[str, str | bool]]:
-    """Return metadata for the 20 built-in Trust Report sample requests."""
+    """Return metadata for the built-in Trust Report sample & regression suite."""
     return [
         {
             "id": case.id,

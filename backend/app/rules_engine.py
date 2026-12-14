@@ -756,28 +756,78 @@ def detect_vague_phrases(
     return findings
 
 
+def _quote_matches_superseded(
+    candidate: str | None,
+    superseded_quotes: set[str] | None,
+) -> bool:
+    """Return True if candidate quote/phrase contains or matches any superseded value."""
+    if not candidate or not superseded_quotes:
+        return False
+    cand_low = " ".join(candidate.strip().lower().split())
+    for sq in superseded_quotes:
+        sq_low = " ".join(sq.strip().lower().split())
+        if not sq_low:
+            continue
+        if sq_low == cand_low:
+            return True
+        if re.search(rf"(?<!\w){re.escape(sq_low)}(?!\w)", cand_low):
+            return True
+    return False
+
+
+def _strip_date_prefix(raw: str) -> str:
+    cleaned = re.sub(
+        r"^(?:deadline|due(?:\s+date)?|target(?:\s+launch)?|completed|delivered|ready|launch(?:ed)?|live|by)\b(?:\s+(?:is|date\s+is|on))?\s*:?\s*",
+        "",
+        raw.strip(),
+        flags=re.IGNORECASE,
+    )
+    return re.sub(r"\s+", " ", cleaned.strip(" .,;:")).lower()
+
+
 def extract_explicit_corrections(
     text: str,
     client_reply: str | None = None,
 ) -> tuple[list[SupersededItem], set[str]]:
-    """Detect explicit client corrections (e.g. 'Correction: ... instead of ...') that supersede older facts."""
+    """Detect explicit client corrections across budgets, deadlines, pages, platforms, revisions, and features.
+
+    Supports multi-step consecutive correction chains (e.g. ₹36,000 -> ₹48,000 -> ₹55,000)
+    by tracking the active value per category chronologically and superseding all prior values.
+    """
     superseded_items: list[SupersededItem] = []
     superseded_quotes: set[str] = set()
 
     correction_marker_re = re.compile(
-        r"\b(?:correction\s*:|correction\b|corrected\b|revised\b|final\s+approved\b|finalized?\b|updated\s+(?:budget|deadline|page\s+count|platform|scope|timeline)|changed?\s+from\b|replace\b[^.!?]*\bwith\b)",
+        r"\b(?:"
+        r"correction\s*:?|corrected\b|revised\b|final\s+approved\b|finalized?\b|"
+        r"updated\b|update\s*:|"
+        r"chang(?:e|ed|ing)\s+(?:the\s+|our\s+|my\s+)?(?:budget|deadline|due\s+date|page\s*count|pages?|platform|platforms|scope|timeline|revision\s*limit|revisions?|deliverables?|features?)|"
+        r"chang(?:e|ed)\s+(?:from|to)\b|"
+        r"switch(?:ed|ing)?\s+(?:from|to)\b|"
+        r"replace\b[^.!?]*\bwith\b|"
+        r"actually[,:\s]+(?:make\s+it|the\s+|our\s+|it\s+is|set\s+to|use\s+|only\s+)|"
+        r"make\s+it\b|"
+        r"(?:budget|deadline|due\s+date|timeline|page\s*count|revision\s*limit|platform)\s+(?:is\s+now|has\s+changed\s+to|updated\s+to)\b|"
+        r"new\s+(?:budget|deadline|due\s+date|page\s*count|revision\s*limit|platform)\b|"
+        r"no\s+longer\s+(?:want|need|require|support)\b|"
+        r"(?:ios|android)\s+only\b"
+        r")",
         flags=re.IGNORECASE,
     )
     budget_re = re.compile(
-        r"(?:₹|rs\.?|inr|\$|usd|eur|gbp|£)\s*[\d,]+(?:\s*(?:k|lakh|lakhs|m))?",
+        r"(?:₹|rs\.?|inr|\$|usd|eur|gbp|£)\s*[\d,]+(?:\.\d+)?(?:\s*(?:k|lakh|lakhs|m))?",
         flags=re.IGNORECASE,
     )
     page_re = re.compile(
-        r"\b(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s*[- ]?pages?\b",
+        r"\b(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s*[- ]?(?:pages?|screens?|mockups?|assets?)\b",
+        flags=re.IGNORECASE,
+    )
+    revision_re = re.compile(
+        r"\b(?:\d+|one|two|three|four|five|unlimited)\s*[- ]?(?:rounds?\s+of\s+)?revisions?\b",
         flags=re.IGNORECASE,
     )
     platform_re = re.compile(
-        r"\b(?:react\s+native|flutter|ios\s+and\s+android|android\s+only|ios\s+only|ios|android|vercel|aws|netlify|wordpress|shopify)\b",
+        r"\b(?:android\s+and\s+ios|ios\s+and\s+android|ios\s+only|android\s+only|react\s+native|flutter|cross[- ]platform|ios|android|vercel|aws|netlify|wordpress|shopify)\b",
         flags=re.IGNORECASE,
     )
 
@@ -785,136 +835,165 @@ def extract_explicit_corrections(
     if client_reply and client_reply.strip():
         sources.append(("reply", client_reply))
 
-    # Track prior occurrences by category so 'Correction: final approved budget is ₹45,000' finds the old one
     all_sentences: list[tuple[EvidenceSource, str]] = []
     for src, body in sources:
         for sp in split_sentences_with_offsets(body):
             all_sentences.append((src, sp.text))
 
-    for idx, (src, sent) in enumerate(all_sentences):
-        if not correction_marker_re.search(sent):
-            continue
+    # Maintain chronological active values per canonical category so chains update step by step
+    active_by_cat: dict[str, tuple[EvidenceSource, str, str]] = {}
 
-        # 1. Explicit "instead of <old>" inside the same sentence (preserve commas inside numbers like ₹30,000)
+    def _record_superseded(
+        cat: str,
+        label_prefix: str,
+        old_quote: str,
+        old_src: EvidenceSource,
+        new_quote: str,
+        new_src: EvidenceSource,
+        norm_key: str,
+    ) -> None:
+        superseded_quotes.add(old_quote.lower())
+        if norm_key and norm_key != old_quote.lower():
+            superseded_quotes.add(norm_key)
+        superseded_items.append(
+            SupersededItem(
+                category=cat,
+                previous_text=f"{label_prefix}: {old_quote}",
+                previous_quote=old_quote,
+                previous_source=old_src,
+                new_value=new_quote,
+                new_quote=new_quote,
+                new_source=new_src,
+                reason=f'Explicit client correction superseded "{old_quote}" with "{new_quote}".',
+            )
+        )
+
+    for src, sent in all_sentences:
+        is_correction = bool(correction_marker_re.search(sent))
         m_instead = re.search(r"\binstead\s+of\s+([^.!?;]+)", sent, flags=re.IGNORECASE)
         old_clause = m_instead.group(1).strip() if m_instead else ""
         new_clause = sent[: m_instead.start()].strip() if m_instead else sent
 
-        # Check Budgets
+        # Track non-correction baseline values as well so later corrections supersede them in order
+        # 1. Budget
         new_b = budget_re.search(new_clause)
-        old_b = budget_re.search(old_clause) if old_clause else None
-        if new_b and not old_b:
-            for prev_src, prev_sent in all_sentences[:idx]:
-                pm = budget_re.search(prev_sent)
-                if pm and pm.group(0).strip().lower() != new_b.group(0).strip().lower():
-                    old_b = pm
-                    old_b_src = prev_src
-                    break
-            else:
-                old_b_src = "original"
-        else:
-            old_b_src = "original"
+        if is_correction and new_b:
+            nq = new_b.group(0).strip()
+            old_b = budget_re.search(old_clause) if old_clause else None
+            if old_b:
+                oq = old_b.group(0).strip()
+                if oq.lower() != nq.lower():
+                    _record_superseded("budget", "Stated budget", oq, active_by_cat.get("budget", ("original", "", ""))[0] if active_by_cat.get("budget") else "original", nq, src, oq.lower())
+                if "budget" in active_by_cat and active_by_cat["budget"][2] != nq.lower() and active_by_cat["budget"][2] != oq.lower():
+                    prev_src, prev_q, prev_k = active_by_cat["budget"]
+                    _record_superseded("budget", "Stated budget", prev_q, prev_src, nq, src, prev_k)
+            elif "budget" in active_by_cat and active_by_cat["budget"][2] != nq.lower():
+                prev_src, prev_q, prev_k = active_by_cat["budget"]
+                _record_superseded("budget", "Stated budget", prev_q, prev_src, nq, src, prev_k)
+            active_by_cat["budget"] = (src, nq, nq.lower())
+        elif new_b and not is_correction:
+            nq = new_b.group(0).strip()
+            if "budget" not in active_by_cat:
+                active_by_cat["budget"] = (src, nq, nq.lower())
 
-        if new_b and old_b:
-            oq, nq = old_b.group(0).strip(), new_b.group(0).strip()
-            if oq.lower() != nq.lower():
-                superseded_quotes.add(oq.lower())
-                superseded_items.append(
-                    SupersededItem(
-                        category="budget",
-                        previous_text=f"Stated budget: {oq}",
-                        previous_quote=oq,
-                        previous_source=old_b_src,
-                        new_value=nq,
-                        new_quote=nq,
-                        new_source=src,
-                        reason=f'Explicit client correction superseded "{oq}" with "{nq}".',
-                    )
-                )
-
-        # Check Deadlines / Dates
+        # 2. Deadline / Timeline
         new_d = _DATE_TIMELINE_RE.search(new_clause)
-        old_d = _DATE_TIMELINE_RE.search(old_clause) if old_clause else None
-        old_d_src: EvidenceSource = "original"
-        if new_d and not old_d:
-            for prev_src, prev_sent in all_sentences[:idx]:
-                pm = _DATE_TIMELINE_RE.search(prev_sent)
-                if pm and pm.group(0).strip().lower() != new_d.group(0).strip().lower():
-                    old_d = pm
-                    old_d_src = prev_src
-                    break
-        if new_d and old_d:
-            oq, nq = old_d.group(0).strip(), new_d.group(0).strip()
-            if oq.lower() != nq.lower():
-                superseded_quotes.add(oq.lower())
-                superseded_items.append(
-                    SupersededItem(
-                        category="timeline",
-                        previous_text=f"Target delivery deadline: {oq}",
-                        previous_quote=oq,
-                        previous_source=old_d_src,
-                        new_value=nq,
-                        new_quote=nq,
-                        new_source=src,
-                        reason=f'Explicit client correction superseded deadline "{oq}" with "{nq}".',
-                    )
-                )
+        if is_correction and new_d:
+            nq = new_d.group(0).strip()
+            n_key = _strip_date_prefix(nq)
+            old_d = _DATE_TIMELINE_RE.search(old_clause) if old_clause else None
+            if old_d:
+                oq = old_d.group(0).strip()
+                o_key = _strip_date_prefix(oq)
+                if o_key != n_key:
+                    _record_superseded("timeline", "Target delivery deadline", oq, active_by_cat.get("timeline", ("original", "", ""))[0] if active_by_cat.get("timeline") else "original", nq, src, o_key)
+                if "timeline" in active_by_cat and active_by_cat["timeline"][2] not in (n_key, o_key):
+                    prev_src, prev_q, prev_k = active_by_cat["timeline"]
+                    _record_superseded("timeline", "Target delivery deadline", prev_q, prev_src, nq, src, prev_k)
+            elif "timeline" in active_by_cat and active_by_cat["timeline"][2] != n_key:
+                prev_src, prev_q, prev_k = active_by_cat["timeline"]
+                _record_superseded("timeline", "Target delivery deadline", prev_q, prev_src, nq, src, prev_k)
+            active_by_cat["timeline"] = (src, nq, n_key)
+        elif new_d and not is_correction:
+            nq = new_d.group(0).strip()
+            if "timeline" not in active_by_cat:
+                active_by_cat["timeline"] = (src, nq, _strip_date_prefix(nq))
 
-        # Check Page Counts
+        # 3. Page / Screen / Asset Counts
         new_p = page_re.search(new_clause)
-        old_p = page_re.search(old_clause) if old_clause else None
-        old_p_src: EvidenceSource = "original"
-        if new_p and not old_p:
-            for prev_src, prev_sent in all_sentences[:idx]:
-                pm = page_re.search(prev_sent)
-                if pm and pm.group(0).strip().lower() != new_p.group(0).strip().lower():
-                    old_p = pm
-                    old_p_src = prev_src
-                    break
-        if new_p and old_p:
-            oq, nq = old_p.group(0).strip(), new_p.group(0).strip()
-            if oq.lower() != nq.lower():
-                superseded_quotes.add(oq.lower())
-                superseded_items.append(
-                    SupersededItem(
-                        category="deliverables",
-                        previous_text=f"Deliverable scope size: {oq}",
-                        previous_quote=oq,
-                        previous_source=old_p_src,
-                        new_value=nq,
-                        new_quote=nq,
-                        new_source=src,
-                        reason=f'Explicit client correction superseded "{oq}" with "{nq}".',
-                    )
-                )
+        if is_correction and new_p:
+            nq = new_p.group(0).strip()
+            n_key = nq.lower()
+            old_p = page_re.search(old_clause) if old_clause else None
+            if old_p:
+                oq = old_p.group(0).strip()
+                if oq.lower() != n_key:
+                    _record_superseded("deliverables", "Deliverable scope size", oq, active_by_cat.get("deliverables_count", ("original", "", ""))[0] if active_by_cat.get("deliverables_count") else "original", nq, src, oq.lower())
+                if "deliverables_count" in active_by_cat and active_by_cat["deliverables_count"][2] not in (n_key, oq.lower()):
+                    prev_src, prev_q, prev_k = active_by_cat["deliverables_count"]
+                    _record_superseded("deliverables", "Deliverable scope size", prev_q, prev_src, nq, src, prev_k)
+            elif "deliverables_count" in active_by_cat and active_by_cat["deliverables_count"][2] != n_key:
+                prev_src, prev_q, prev_k = active_by_cat["deliverables_count"]
+                _record_superseded("deliverables", "Deliverable scope size", prev_q, prev_src, nq, src, prev_k)
+            active_by_cat["deliverables_count"] = (src, nq, n_key)
+        elif new_p and not is_correction:
+            nq = new_p.group(0).strip()
+            if "deliverables_count" not in active_by_cat:
+                active_by_cat["deliverables_count"] = (src, nq, nq.lower())
 
-        # Check Platforms / Tech stack
+        # 4. Revision Limits
+        new_rev = revision_re.search(new_clause)
+        if is_correction and new_rev:
+            nq = new_rev.group(0).strip()
+            n_key = nq.lower()
+            old_rev = revision_re.search(old_clause) if old_clause else None
+            if old_rev and old_rev.group(0).strip().lower() != n_key:
+                oq = old_rev.group(0).strip()
+                _record_superseded("constraints", "Revision limit specified", oq, active_by_cat.get("revisions", ("original", "", ""))[0] if active_by_cat.get("revisions") else "original", nq, src, oq.lower())
+            elif "revisions" in active_by_cat and active_by_cat["revisions"][2] != n_key:
+                prev_src, prev_q, prev_k = active_by_cat["revisions"]
+                _record_superseded("constraints", "Revision limit specified", prev_q, prev_src, nq, src, prev_k)
+            active_by_cat["revisions"] = (src, nq, n_key)
+        elif new_rev and not is_correction:
+            nq = new_rev.group(0).strip()
+            if "revisions" not in active_by_cat:
+                active_by_cat["revisions"] = (src, nq, nq.lower())
+
+        # 5. Platforms / Tech Stack (e.g. Android and iOS -> iOS only)
         new_pl = platform_re.search(new_clause)
-        old_pl = platform_re.search(old_clause) if old_clause else None
-        old_pl_src: EvidenceSource = "original"
-        if new_pl and not old_pl:
-            for prev_src, prev_sent in all_sentences[:idx]:
-                pm = platform_re.search(prev_sent)
-                if pm and pm.group(0).strip().lower() != new_pl.group(0).strip().lower():
-                    old_pl = pm
-                    old_pl_src = prev_src
-                    break
-        if new_pl and old_pl:
-            oq, nq = old_pl.group(0).strip(), new_pl.group(0).strip()
-            if oq.lower() != nq.lower():
-                superseded_quotes.add(oq.lower())
-                superseded_items.append(
-                    SupersededItem(
-                        category="technical_requirements",
-                        previous_text=f"Technical / platform specification: {oq}",
-                        previous_quote=oq,
-                        previous_source=old_pl_src,
-                        new_value=nq,
-                        new_quote=nq,
-                        new_source=src,
-                        reason=f'Explicit client correction superseded "{oq}" with "{nq}".',
-                    )
-                )
+        if is_correction and new_pl:
+            nq = new_pl.group(0).strip()
+            n_key = nq.lower()
+            old_pl = platform_re.search(old_clause) if old_clause else None
+            if old_pl:
+                oq = old_pl.group(0).strip()
+                if oq.lower() != n_key:
+                    _record_superseded("technical_requirements", "Technical / platform specification", oq, active_by_cat.get("platform", ("original", "", ""))[0] if active_by_cat.get("platform") else "original", nq, src, oq.lower())
+                    if "ios only" in n_key and "android" in oq.lower():
+                        superseded_quotes.add("android")
+                    elif "android only" in n_key and "ios" in oq.lower():
+                        superseded_quotes.add("ios")
+            if "platform" in active_by_cat and active_by_cat["platform"][2] != n_key:
+                prev_src, prev_q, prev_k = active_by_cat["platform"]
+                if not old_pl or prev_k != old_pl.group(0).strip().lower():
+                    _record_superseded("technical_requirements", "Technical / platform specification", prev_q, prev_src, nq, src, prev_k)
+                if "ios only" in n_key and "android" in prev_k:
+                    superseded_quotes.add("android")
+                elif "android only" in n_key and "ios" in prev_k:
+                    superseded_quotes.add("ios")
+            active_by_cat["platform"] = (src, nq, n_key)
+        elif new_pl and not is_correction:
+            nq = new_pl.group(0).strip()
+            if "platform" not in active_by_cat:
+                active_by_cat["platform"] = (src, nq, nq.lower())
+
+        # 6. Explicit feature / deliverable replacements ("replace X with Y")
+        m_rep = re.search(r"\breplace\s+(.+?)\s+with\s+(.+?)(?:[.!?]|$)", sent, flags=re.IGNORECASE)
+        if m_rep:
+            oq = m_rep.group(1).strip(" .,")
+            nq = m_rep.group(2).strip(" .,")
+            if oq and nq and oq.lower() != nq.lower():
+                _record_superseded("functional_requirements", "Feature / deliverable scope", oq, "original", nq, src, oq.lower())
 
     return superseded_items, superseded_quotes
 
@@ -930,8 +1009,7 @@ def detect_contradictions(
     sup_set = {q.strip().lower() for q in (superseded_quotes or set()) if q.strip()}
 
     def _is_superseded(quote: str) -> bool:
-        ql = quote.strip().lower()
-        return any(s == ql or s in ql or ql in s for s in sup_set)
+        return _quote_matches_superseded(quote, sup_set)
 
     def first_match(pattern: str) -> tuple[int, int, str, EvidenceSource] | None:
         m = re.search(pattern, text, flags=re.IGNORECASE)
@@ -1320,11 +1398,17 @@ def detect_contradictions(
     if client_reply:
         orig_units: dict[str, tuple[int, int, str, int]] = {}
         for m in unit_re.finditer(text):
+            if _is_superseded(m.group(0)):
+                continue
             unit = m.group(1).lower().rstrip("s")
             val = _parse_count(m.group(0))
             if val is not None:
                 orig_units[unit] = (m.start(), m.end(), m.group(0).strip(), val)
         for m in unit_re.finditer(client_reply):
+            if _is_superseded(m.group(0)):
+                continue
+            if re.search(rf"\binstead\s+of\s+{re.escape(m.group(0).strip())}", client_reply, flags=re.IGNORECASE):
+                continue
             unit = m.group(1).lower().rstrip("s")
             val = _parse_count(m.group(0))
             if unit in orig_units and val is not None:
@@ -1592,15 +1676,26 @@ def _classify_sentence_dynamically(
             active_sentence = ". ".join(positive_clauses)
             active_lower = active_sentence.lower()
 
+    superseded_hit = False
+    # Strip trailing "instead of <superseded value>" from active clause before value extraction
+    clean_for_extraction = re.sub(
+        r",?\s*\binstead\s+of\s+[^.!?;]+",
+        "",
+        active_sentence,
+        flags=re.IGNORECASE,
+    ).strip()
+
     # 2. Budget & Timeline extraction
     budget_match = re.search(
         r"(?:budget\s+(?:is|of)\s*)?(?:₹|rs\.?|inr|\$|usd|eur|gbp|£)\s*[\d,]+(?:\s*(?:k|lakh|lakhs|m))?",
-        active_sentence,
+        clean_for_extraction,
         flags=re.IGNORECASE,
     )
     if budget_match:
         bq = budget_match.group(0).strip()
-        if not superseded_quotes or bq.lower() not in superseded_quotes:
+        if _quote_matches_superseded(bq, superseded_quotes):
+            superseded_hit = True
+        else:
             results.append(
                 {
                     "text": f"Stated budget: {bq}",
@@ -1637,10 +1732,12 @@ def _classify_sentence_dynamically(
             }
         )
 
-    timeline_match = _DATE_TIMELINE_RE.search(active_sentence)
+    timeline_match = _DATE_TIMELINE_RE.search(clean_for_extraction)
     if timeline_match:
         tq = timeline_match.group(0).strip()
-        if not superseded_quotes or tq.lower() not in superseded_quotes:
+        if _quote_matches_superseded(tq, superseded_quotes):
+            superseded_hit = True
+        else:
             results.append(
                 {
                     "text": f"Target delivery deadline: {tq}",
@@ -1668,10 +1765,12 @@ def _classify_sentence_dynamically(
         )
 
     # 2b. Page / screen / revision count extraction
-    count_match = _PAGE_OR_ASSET_COUNT_RE.search(active_sentence)
+    count_match = _PAGE_OR_ASSET_COUNT_RE.search(clean_for_extraction)
     if count_match:
         matched_phrase = count_match.group(0).strip()
-        if not superseded_quotes or matched_phrase.lower() not in superseded_quotes:
+        if _quote_matches_superseded(matched_phrase, superseded_quotes):
+            superseded_hit = True
+        else:
             is_revision = "revision" in matched_phrase.lower()
             results.append(
                 {
@@ -1815,9 +1914,20 @@ def _classify_sentence_dynamically(
                 }
             )
         else:
+            obj_text = _summarize_clause(active_sentence)
+            if superseded_quotes:
+                for sq in sorted(superseded_quotes, key=len, reverse=True):
+                    if not sq.strip():
+                        continue
+                    obj_text = re.sub(
+                        rf",?\s*(?:\b(?:for|with|due(?:\s+date)?|hosted\s+on|using|including|include|by)\b\s+)?(?<!\w){re.escape(sq.strip())}(?!\w)",
+                        "",
+                        obj_text,
+                        flags=re.IGNORECASE,
+                    ).strip(" ,.-")
             results.append(
                 {
-                    "text": f"Project objective: {_summarize_clause(active_sentence)}",
+                    "text": f"Project objective: {obj_text or _summarize_clause(active_sentence)}",
                     "category": "project_objective",
                     "status": "confirmed",
                     "polarity": "required",
@@ -1828,29 +1938,60 @@ def _classify_sentence_dynamically(
 
     # 6b. Explicit platform / hosting / format / brand-guideline statements
     if re.search(
-        r"\b(?:ios\s+and\s+android|android|ios|react\s+native|flutter|vercel|netlify|aws|wordpress|shopify|responsive|figma|svg|png|pdf|colou?r\s+palette|typography|brand\s+guidelines)\b",
-        active_lower,
+        r"\b(?:ios\s+and\s+android|android\s+and\s+ios|ios\s+only|android\s+only|android|ios|react\s+native|flutter|vercel|netlify|aws|wordpress|shopify|responsive|figma|svg|png|pdf|colou?r\s+palette|typography|brand\s+guidelines)\b",
+        clean_for_extraction.lower(),
     ) and not any(r["category"] in ("technical_requirements", "deliverables") and r.get("polarity") != "excluded" for r in results):
-        is_format_or_design = bool(re.search(r"\b(?:figma|svg|png|pdf|colou?r\s+palette|typography|brand\s+guidelines)\b", active_lower))
+        is_format_or_design = bool(re.search(r"\b(?:figma|svg|png|pdf|colou?r\s+palette|typography|brand\s+guidelines)\b", clean_for_extraction.lower()))
         plat_match = re.search(
-            r"\b(?:ios\s+and\s+android|android|ios|react\s+native|flutter|vercel|netlify|aws|wordpress|shopify|responsive|figma|svg|png|pdf|colou?r\s+palette|typography|brand\s+guidelines)\b",
-            active_sentence,
+            r"\b(?:ios\s+and\s+android|android\s+and\s+ios|ios\s+only|android\s+only|android|ios|react\s+native|flutter|vercel|netlify|aws|wordpress|shopify|responsive|figma|svg|png|pdf|colou?r\s+palette|typography|brand\s+guidelines)\b",
+            clean_for_extraction,
             flags=re.IGNORECASE,
         )
-        results.append(
-            {
-                "text": (
-                    f"Design / format specification: {_summarize_clause(active_sentence)}"
-                    if is_format_or_design
-                    else f"Technical / platform specification: {_summarize_clause(active_sentence)}"
-                ),
-                "category": "deliverables" if is_format_or_design else "technical_requirements",
-                "status": "confirmed",
-                "polarity": "required",
-                "quote": sentence if (plat_match is None or len(active_sentence.split()) <= 18) else plat_match.group(0),
-                "source": source,
-            }
-        )
+        pq = plat_match.group(0).strip() if plat_match else ""
+        if pq and _quote_matches_superseded(pq, superseded_quotes):
+            superseded_hit = True
+        else:
+            use_short = plat_match is not None and (
+                _quote_matches_superseded(sentence, superseded_quotes) or len(active_sentence.split()) > 18
+            )
+            chosen_desc = pq if (use_short and pq) else _summarize_clause(clean_for_extraction)
+            chosen_quote = pq if (use_short and pq) else sentence
+            results.append(
+                {
+                    "text": (
+                        f"Design / format specification: {chosen_desc}"
+                        if is_format_or_design
+                        else f"Technical / platform specification: {chosen_desc}"
+                    ),
+                    "category": "deliverables" if is_format_or_design else "technical_requirements",
+                    "status": "confirmed",
+                    "polarity": "required",
+                    "quote": chosen_quote,
+                    "source": source,
+                }
+            )
+            if "ios only" in clean_for_extraction.lower() and _quote_matches_superseded("android", superseded_quotes):
+                results.append(
+                    {
+                        "text": "Confirmed Exclusion (Out of Scope): Android (switched to iOS only)",
+                        "category": "constraints",
+                        "status": "confirmed",
+                        "polarity": "excluded",
+                        "quote": sentence,
+                        "source": source,
+                    }
+                )
+            elif "android only" in clean_for_extraction.lower() and _quote_matches_superseded("ios", superseded_quotes):
+                results.append(
+                    {
+                        "text": "Confirmed Exclusion (Out of Scope): iOS (switched to Android only)",
+                        "category": "constraints",
+                        "status": "confirmed",
+                        "polarity": "excluded",
+                        "quote": sentence,
+                        "source": source,
+                    }
+                )
 
     # 7. Clear functional requirements
     if (
@@ -1921,7 +2062,7 @@ def _classify_sentence_dynamically(
             active_lower,
         )
     )
-    if not results and len(active_sentence.split()) >= 4 and has_domain_signal:
+    if not results and not superseded_hit and len(active_sentence.split()) >= 4 and has_domain_signal:
         has_vague = any(re.search(r"\b" + re.escape(t) + r"\b", active_lower) for t in VAGUE_LEXICON)
         is_background = bool(
             re.search(r"\b(?:facing|problems?|challenges?|depends\s+on|currently|background|our\s+community)\b", active_lower)
@@ -2120,15 +2261,18 @@ def evaluate_project_checklist(
 
     def search_pattern(pat: str, skip_negated: bool = True) -> tuple[int, int, str, EvidenceSource] | None:
         candidates: list[tuple[EvidenceSource, str]] = []
-        # Prefer newest non-superseded reply evidence when corrections superseded original, else original then reply
+        # Check newest non-superseded reply evidence first (reversed chronological order) so final corrections win
         if client_reply:
             candidates.append(("reply", client_reply))
-        candidates.insert(0, ("original", original_request))
+        candidates.append(("original", original_request))
 
         for src, body in candidates:
-            for match in re.finditer(pat, body, flags=re.IGNORECASE):
+            matches = list(re.finditer(pat, body, flags=re.IGNORECASE))
+            if src == "reply":
+                matches = list(reversed(matches))
+            for match in matches:
                 matched_text = body[match.start() : match.end()]
-                if matched_text.strip().lower() in sup_set:
+                if _quote_matches_superseded(matched_text, sup_set):
                     continue
                 if re.search(rf"\binstead\s+of\s+{re.escape(matched_text)}", body, flags=re.IGNORECASE):
                     continue

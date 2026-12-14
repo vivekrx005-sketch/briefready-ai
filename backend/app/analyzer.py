@@ -420,6 +420,7 @@ def build_complete_analysis(
             extracted["items"],
             client_reply=client_reply,
             superseded_quotes=superseded_quotes,
+            superseded_items=superseded_items,
         )
     )
     verified_contradictions, rejected_contras = verify_contradictions_with_audit(
@@ -604,6 +605,10 @@ def process_client_reply(
             base_status_by_cat[i.category] = i.status
 
     base_chk_by_key = {c.key: c for c in baseline.checklist}
+    base_confirmed_cats = {
+        i.category for i in baseline.items if i.status == "confirmed" and i.polarity != "excluded"
+    }
+    superseded_cats = {s.category for s in updated.superseded_items}
     newly_confirmed_items = [
         i
         for i in updated.items
@@ -611,7 +616,10 @@ def process_client_reply(
         and (i.category, i.text.lower()) not in base_confirmed_keys
         and (
             i.polarity == "excluded"
-            or (i.quote or "").strip().lower() not in base_confirmed_quotes
+            or (
+                (i.quote or "").strip().lower() not in base_confirmed_quotes
+                and not (i.category in superseded_cats and i.category in base_confirmed_cats)
+            )
         )
     ]
 
@@ -775,6 +783,7 @@ def recalculate_brief_state(
             items,
             client_reply=client_reply,
             superseded_quotes=superseded_quotes,
+            superseded_items=superseded_items,
         )
     )
     verified_contradictions, rejected_contras = verify_contradictions_with_audit(

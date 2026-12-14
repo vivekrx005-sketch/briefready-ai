@@ -24,6 +24,38 @@ def build_client_questions(
     questions: list[ClientQuestionItem] = []
     seen_q: set[str] = set()
 
+    # Collect explicitly excluded feature terms so we never ask irrelevant how-to questions about out-of-scope items
+    excluded_phrases: list[str] = []
+    for item in items:
+        if getattr(item, "polarity", "required") == "excluded":
+            raw_excl = item.text.lower()
+            raw_excl = raw_excl.replace("confirmed exclusion (out of scope):", "").strip()
+            raw_excl = raw_excl.split("(")[0].strip()
+            if raw_excl:
+                excluded_phrases.append(raw_excl)
+
+    def _is_question_about_excluded_feature(q_text: str, q_cat: str) -> bool:
+        if not excluded_phrases:
+            return False
+        ql = q_text.lower()
+        for ex in excluded_phrases:
+            if any(k in ex for k in ("payment", "checkout", "stripe", "razorpay", "paypal")):
+                if any(k in ql for k in ("payment", "checkout", "billing")):
+                    return True
+            if any(k in ex for k in ("login", "auth", "registration", "sign in", "account")):
+                if any(k in ql for k in ("login", "auth", "registration", "account", "sign-up")) or "login_authentication" in q_cat:
+                    return True
+            if "android" in ex and "ios" not in ex:
+                if "android" in ql and "ios" not in ql:
+                    return True
+            if "ios" in ex and "android" not in ex:
+                if "ios" in ql and "android" not in ql:
+                    return True
+            if any(k in ex for k in ("notification", "push alert")):
+                if "notification" in ql or "push" in ql or "notifications" in q_cat:
+                    return True
+        return False
+
     def add_question(
         question: str,
         priority: str,
@@ -34,6 +66,8 @@ def build_client_questions(
     ) -> None:
         normalized = question.strip().lower()
         if not normalized or normalized in seen_q:
+            return
+        if category != "contradiction" and _is_question_about_excluded_feature(normalized, category):
             return
         seen_q.add(normalized)
         questions.append(

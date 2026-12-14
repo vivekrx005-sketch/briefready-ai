@@ -418,11 +418,49 @@ def verify_requirements_evidence(
     return verified, notices
 
 
+def _matches_superseded_value(
+    quote: str,
+    claim_text: str,
+    claim_category: str,
+    superseded_quotes: set[str] | None,
+    superseded_items: list[SupersededItem] | None = None,
+) -> bool:
+    """Check whether a non-excluded claim relies on a superseded quote/value."""
+    if not superseded_quotes and not superseded_items:
+        return False
+    q_low = " ".join(quote.strip().lower().split())
+    c_low = " ".join(claim_text.strip().lower().split())
+
+    def _hit(sq: str) -> bool:
+        sq_low = " ".join(sq.strip().lower().split())
+        if not sq_low:
+            return False
+        if sq_low == q_low or sq_low == c_low:
+            return True
+        pat = rf"(?<!\w){re.escape(sq_low)}(?!\w)"
+        return bool(re.search(pat, q_low) or re.search(pat, c_low))
+
+    if superseded_items:
+        for sup in superseded_items:
+            if sup.category == claim_category or claim_category in ("budget", "timeline", "deliverables", "constraints", "technical_requirements", "functional_requirements"):
+                if sup.category == claim_category and _hit(sup.previous_quote):
+                    return True
+                # Same quote directly superseded (except broad project_objective multi-clause text)
+                if claim_category != "project_objective" and _hit(sup.previous_quote):
+                    return True
+    elif superseded_quotes:
+        for sq in superseded_quotes:
+            if claim_category != "project_objective" and _hit(sq):
+                return True
+    return False
+
+
 def verify_requirements_with_audit(
     request_text: str,
     items: list[RequirementItem],
     client_reply: str | None = None,
     superseded_quotes: set[str] | None = None,
+    superseded_items: list[SupersededItem] | None = None,
 ) -> tuple[list[RequirementItem], list[str], tuple[list[VerifiedClaimItem], list[RejectedClaimItem]]]:
     """Verify requirement items syntactically + semantically and emit Trust Report audit records."""
     verified: list[RequirementItem] = []
@@ -444,6 +482,10 @@ def verify_requirements_with_audit(
                     }
                 )
             )
+            continue
+
+        if item.verification_state == "superseded":
+            notices.append(f'Removed superseded item "{item.text}" from active scope.')
             continue
 
         # Never allow user_approved items to impersonate client_verified evidence
@@ -501,32 +543,18 @@ def verify_requirements_with_audit(
         if span is not None:
             start, end, exact_quote, src = span
 
-            # Guard 1: Check superseded evidence
-            if superseded_quotes and exact_quote.strip().lower() in superseded_quotes:
-                reason = "This evidence quote has been superseded by a newer client correction."
-                notices.append(f'Held "{item.text}": {reason}')
-                rejected_claims.append(
-                    RejectedClaimItem(
-                        claim_text=item.text,
-                        category=item.category,
-                        attempted_quote=exact_quote,
-                        reason=reason,
-                        action_taken="Marked Superseded (not active Confirmed scope)",
-                    )
+            # Guard 1: Check superseded evidence -> remove from active scope cleanly (preserved in superseded_items)
+            if item.verification_state == "superseded" or (
+                item.polarity != "excluded"
+                and _matches_superseded_value(
+                    exact_quote,
+                    item.text,
+                    item.category,
+                    superseded_quotes,
+                    superseded_items=superseded_items,
                 )
-                verified.append(
-                    item.model_copy(
-                        update={
-                            "status": "unclear",
-                            "verification_state": "superseded",
-                            "quote": exact_quote,
-                            "start": start,
-                            "end": end,
-                            "source": src,
-                            "rejection_reason": reason,
-                        }
-                    )
-                )
+            ):
+                notices.append(f'Moved "{item.text}" to Superseded Corrections (excluded from active scope).')
                 continue
 
             # Guard 2: Unfinalized / TBD wording can never be Confirmed

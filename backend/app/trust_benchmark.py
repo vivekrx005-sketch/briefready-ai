@@ -28,6 +28,10 @@ class BenchmarkSampleCase:
     min_vague: int = 0
     min_missing: int = 0
     expect_reply_promotions: int = 0
+    min_superseded: int = 0
+    required_confirmed_substrings: tuple[str, ...] = ()
+    forbidden_confirmed_substrings: tuple[str, ...] = ()
+    required_excluded_substrings: tuple[str, ...] = ()
 
 
 BENCHMARK_CASES: tuple[BenchmarkSampleCase, ...] = (
@@ -253,6 +257,325 @@ BENCHMARK_CASES: tuple[BenchmarkSampleCase, ...] = (
         ),
         expected_project_type="design",
     ),
+    BenchmarkSampleCase(
+        id="TC-21",
+        title="Budget Supersession Chain (₹36k -> ₹48k -> ₹55k)",
+        category="superseded + client reply",
+        request_text="Build a website for my bakery. The budget is ₹36,000.",
+        client_reply=(
+            "Correction: budget is ₹48,000 instead of ₹36,000.\n\n"
+            "Updated budget: our final approved budget is ₹55,000."
+        ),
+        expected_project_type="website",
+        min_superseded=2,
+        required_confirmed_substrings=("₹55,000",),
+        forbidden_confirmed_substrings=("36,000", "48,000"),
+    ),
+    BenchmarkSampleCase(
+        id="TC-22",
+        title="Deadline Supersession Chain (12 Mar -> 28 Mar -> 5 Apr)",
+        category="superseded + client reply",
+        request_text="Build a website for my bakery. Deadline: 12 March 2027.",
+        client_reply=(
+            "Correction: deadline is 28 March 2027 instead of 12 March 2027.\n\n"
+            "Updated deadline: 5 April 2027."
+        ),
+        expected_project_type="website",
+        min_superseded=2,
+        required_confirmed_substrings=("5 April 2027",),
+        forbidden_confirmed_substrings=("12 March", "28 March"),
+    ),
+    BenchmarkSampleCase(
+        id="TC-23",
+        title="Page Count Supersession (Five -> Eight Pages)",
+        category="superseded + client reply",
+        request_text="Build a website for my bakery. It should have five pages.",
+        client_reply="Correction: make it eight pages instead of five pages.",
+        expected_project_type="website",
+        min_superseded=1,
+        required_confirmed_substrings=("eight pages",),
+        forbidden_confirmed_substrings=("five pages",),
+    ),
+    BenchmarkSampleCase(
+        id="TC-24",
+        title="Platform Supersession (Android & iOS -> iOS Only)",
+        category="superseded + exclusion",
+        request_text="Build a mobile app for Android and iOS.",
+        client_reply="Correction: switch to iOS only instead of Android and iOS.",
+        expected_project_type="app",
+        min_superseded=1,
+        required_confirmed_substrings=("ios only",),
+        forbidden_confirmed_substrings=("android and ios",),
+        required_excluded_substrings=("android",),
+    ),
+    BenchmarkSampleCase(
+        id="TC-25",
+        title="Single-Step Budget Correction (₹30k -> ₹45k)",
+        category="superseded + client reply",
+        request_text="Build a salon website. The budget is ₹30,000.",
+        client_reply="Correction: our final approved budget is ₹45,000 instead of ₹30,000.",
+        expected_project_type="website",
+        min_superseded=1,
+        required_confirmed_substrings=("₹45,000",),
+        forbidden_confirmed_substrings=("30,000",),
+    ),
+    BenchmarkSampleCase(
+        id="TC-26",
+        title="Ambiguous Budget Conflict Preserved",
+        category="contradiction + client reply",
+        request_text="Build a website for my bakery. The budget is ₹30,000.",
+        client_reply="Our budget is ₹45,000.",
+        expected_project_type="website",
+        min_contradictions=1,
+        forbidden_confirmed_substrings=("45,000", "30,000"),
+    ),
+    BenchmarkSampleCase(
+        id="TC-27",
+        title="Revision Limit Supersession (2 -> 4 Revisions)",
+        category="design + superseded",
+        request_text="Design a brand identity and logo with 2 revisions.",
+        client_reply="Correction: revised scope includes 4 revisions instead of 2 revisions.",
+        expected_project_type="design",
+        min_superseded=1,
+        required_confirmed_substrings=("4 revisions",),
+        forbidden_confirmed_substrings=("2 revisions",),
+    ),
+    BenchmarkSampleCase(
+        id="TC-28",
+        title="Explicit Payments & Login Exclusion",
+        category="website + negation",
+        request_text="We need a website for our bakery. We do not want online payments or user login. The budget is ₹30,000.",
+        expected_project_type="website",
+        required_excluded_substrings=("payments", "login"),
+        forbidden_confirmed_substrings=("online payments integration", "user login required"),
+    ),
+    BenchmarkSampleCase(
+        id="TC-29",
+        title="Contrast Clause: Login Required, No Payments",
+        category="website + clause negation",
+        request_text="Build a website for our bakery. We need login but no online payments.",
+        expected_project_type="website",
+        required_confirmed_substrings=("login",),
+        required_excluded_substrings=("payments",),
+    ),
+    BenchmarkSampleCase(
+        id="TC-30",
+        title="No Android App, Only iOS",
+        category="app + clause negation",
+        request_text="Build a delivery mobile app. No Android app, only iOS.",
+        expected_project_type="app",
+        required_confirmed_substrings=("ios",),
+        required_excluded_substrings=("android",),
+    ),
+    BenchmarkSampleCase(
+        id="TC-31",
+        title="Negated Website Turned Into Mobile App",
+        category="app + project-type negation",
+        request_text="We do not want a website. We need a mobile app for bakery deliveries.",
+        expected_project_type="app",
+        required_excluded_substrings=("website",),
+    ),
+    BenchmarkSampleCase(
+        id="TC-32",
+        title="Uncertain Login Requirement Held",
+        category="website + uncertain",
+        request_text="Build a website for our bakery. We have not decided whether login is needed.",
+        expected_project_type="website",
+        forbidden_confirmed_substrings=("login is needed", "login required"),
+    ),
+    BenchmarkSampleCase(
+        id="TC-33",
+        title="Optional Future Login Feature",
+        category="website + optional future",
+        request_text="Build a website for my bakery. We don't need login now, but may add it later.",
+        expected_project_type="website",
+        forbidden_confirmed_substrings=("login required",),
+    ),
+    BenchmarkSampleCase(
+        id="TC-34",
+        title="Not Only Login But Also Payments",
+        category="app + positive inversion",
+        request_text="Build an e-commerce mobile app. Not only login but also payment integration is required.",
+        expected_project_type="app",
+        required_confirmed_substrings=("login",),
+    ),
+    BenchmarkSampleCase(
+        id="TC-35",
+        title="Business Context Bakery != Target Audience",
+        category="website + semantic audience",
+        request_text="Build a website for my bakery.",
+        expected_project_type="website",
+        min_missing=6,
+        forbidden_confirmed_substrings=("target users & audience: my bakery",),
+    ),
+    BenchmarkSampleCase(
+        id="TC-36",
+        title="Bakery Website With Local Customers Audience",
+        category="website + explicit audience",
+        request_text="Build a website for my bakery so local customers can order cakes.",
+        expected_project_type="website",
+        required_confirmed_substrings=("local customers",),
+    ),
+    BenchmarkSampleCase(
+        id="TC-37",
+        title="Content Responsibility Synonym: Supply Images",
+        category="website + reply synonym",
+        request_text="Build a website for my bakery.",
+        client_reply="Our team will supply images and written copy.",
+        expected_project_type="website",
+        expect_reply_promotions=1,
+        required_confirmed_substrings=("supply",),
+    ),
+    BenchmarkSampleCase(
+        id="TC-38",
+        title="Content Responsibility Synonym: Website Copy",
+        category="website + reply synonym",
+        request_text="Build a website for my bakery.",
+        client_reply="I'll send you the website copy.",
+        expected_project_type="website",
+        expect_reply_promotions=1,
+        required_confirmed_substrings=("website copy",),
+    ),
+    BenchmarkSampleCase(
+        id="TC-39",
+        title="Irrelevant Aesthetic Preference Isolated",
+        category="website + irrelevant reply",
+        request_text="Build a website for my bakery.",
+        client_reply="I like green mountains and morning coffee.",
+        expected_project_type="website",
+        expect_reply_promotions=0,
+    ),
+    BenchmarkSampleCase(
+        id="TC-40",
+        title="Short Deadline Correction Without Year (12 Mar -> 5 Apr)",
+        category="website + superseded dates",
+        request_text="Build a bakery website due 12 March.",
+        client_reply="Correction: 28 March instead of 12 March.\n\nActually, make it 5 April.",
+        expected_project_type="website",
+        min_superseded=2,
+        required_confirmed_substrings=("5 april",),
+        forbidden_confirmed_substrings=("12 march", "28 march"),
+    ),
+    BenchmarkSampleCase(
+        id="TC-41",
+        title="Explicit Feature Replacement (Replace X With Y)",
+        category="website + feature supersession",
+        request_text="Build a bakery website with static gallery.",
+        client_reply="Correction: replace static gallery with live cake customizer.",
+        expected_project_type="website",
+        min_superseded=1,
+        forbidden_confirmed_substrings=("deliverable scope size: static gallery",),
+    ),
+    BenchmarkSampleCase(
+        id="TC-42",
+        title="Multi-Round Bakery Full Flow (Budget + Content + Exclusions)",
+        category="website + multi-reply",
+        request_text="Build a website for my bakery.",
+        client_reply=(
+            "The website should have five pages and must be completed by 20 January 2027.\n\n"
+            "Our budget is ₹75,000. We will provide all website text and photos.\n\n"
+            "We do not want online payments or user login."
+        ),
+        expected_project_type="website",
+        expect_reply_promotions=4,
+        required_confirmed_substrings=("five pages", "20 january 2027", "₹75,000"),
+        required_excluded_substrings=("payments", "login"),
+    ),
+    BenchmarkSampleCase(
+        id="TC-43",
+        title="Page Count Contradiction (Five vs Ten Without Correction)",
+        category="contradiction + reply",
+        request_text="Website should have five pages.",
+        client_reply="Website should have ten pages instead of five.",
+        expected_project_type="website",
+        min_contradictions=1,
+        forbidden_confirmed_substrings=("five pages", "ten pages"),
+    ),
+    BenchmarkSampleCase(
+        id="TC-44",
+        title="Mobile App Push Notification & Offline Risk",
+        category="app + vague + risk",
+        request_text="Build an offline-first courier mobile app with push notifications for local drivers, cheap budget.",
+        expected_project_type="app",
+        min_vague=1,
+        required_confirmed_substrings=("drivers",),
+    ),
+    BenchmarkSampleCase(
+        id="TC-45",
+        title="SaaS UI/UX Design Kit Request",
+        category="design + ui/ux",
+        request_text="Design a SaaS analytics UI/UX in Figma for founders, dark theme, 10 screens, 3 revisions, SVG and PNG formats.",
+        expected_project_type="design",
+        required_confirmed_substrings=("10 screens", "3 revisions"),
+    ),
+    BenchmarkSampleCase(
+        id="TC-46",
+        title="Design Brand Kit Ambiguous Colors & Fonts",
+        category="design + reply",
+        request_text="Create a brand identity and logo for our tea brand.",
+        client_reply="Use warm earth tones, serif typography, and deliver Figma plus print-ready PDF by 15 February 2027.",
+        expected_project_type="design",
+        expect_reply_promotions=2,
+        required_confirmed_substrings=("15 february 2027",),
+    ),
+    BenchmarkSampleCase(
+        id="TC-47",
+        title="Healthcare Appointment App Conflict",
+        category="app + contradiction",
+        request_text="Build a React Native healthcare app for 300 patients with simple interface and all features ready within 5 days, budget $500.",
+        expected_project_type="app",
+        min_contradictions=1,
+        min_vague=1,
+    ),
+    BenchmarkSampleCase(
+        id="TC-48",
+        title="Hosting Correction (WordPress -> Vercel)",
+        category="website + superseded hosting",
+        request_text="Build a 4-page marketing website hosted on WordPress.",
+        client_reply="Updated platform: host on Vercel instead of WordPress.",
+        expected_project_type="website",
+        min_superseded=1,
+        required_confirmed_substrings=("vercel",),
+        forbidden_confirmed_substrings=("wordpress",),
+    ),
+    BenchmarkSampleCase(
+        id="TC-49",
+        title="USD to INR Currency Replacement",
+        category="website + currency correction",
+        request_text="Build a dental clinic website. Budget is $1,500.",
+        client_reply="Correction: final approved budget is ₹1,25,000 instead of $1,500.",
+        expected_project_type="website",
+        min_superseded=1,
+        required_confirmed_substrings=("₹1,25,000",),
+        forbidden_confirmed_substrings=("1,500",),
+    ),
+    BenchmarkSampleCase(
+        id="TC-50",
+        title="Internal Workflow Automation (Other Category)",
+        category="other + operations",
+        request_text="Automate monthly invoice reconciliation across our warehouse spreadsheets with Excel export by 30 November 2026.",
+        expected_project_type="other",
+        required_confirmed_substrings=("30 november 2026",),
+    ),
+    BenchmarkSampleCase(
+        id="TC-51",
+        title="E-Commerce Bakery Ordering Website",
+        category="website + ordering",
+        request_text="Build an e-commerce website for shoppers to order artisan breads, hosted on Shopify, deadline 18 August 2027, budget ₹90,000.",
+        expected_project_type="website",
+        required_confirmed_substrings=("shoppers", "₹90,000", "18 august 2027"),
+    ),
+    BenchmarkSampleCase(
+        id="TC-52",
+        title="Dual Platform Fitness App With Revision Correction",
+        category="app + design + superseded",
+        request_text="Build an iOS and Android fitness tracker app for gym members. Include 1 revision and budget ₹85,000.",
+        client_reply="Correction: include 3 revisions instead of 1 revision. Deadline is 10 May 2027.",
+        expected_project_type="app",
+        min_superseded=1,
+        required_confirmed_substrings=("3 revisions", "10 may 2027", "₹85,000"),
+        forbidden_confirmed_substrings=("1 revision",),
+    ),
 )
 
 
@@ -310,11 +633,14 @@ def run_trust_benchmark(provider: str = "demo") -> TrustBenchmarkResponse:
                 provider_override=provider,
             )
             analysis = reply_res.analysis
-            if len(reply_res.moved_to_confirmed) < case.expect_reply_promotions:
+            if (
+                case.expect_reply_promotions > 0
+                and len(reply_res.moved_to_confirmed) < case.expect_reply_promotions
+            ):
                 failures.append(
                     f"Expected >= {case.expect_reply_promotions} reply promotions, got {len(reply_res.moved_to_confirmed)}."
                 )
-            if reply_res.after_score < reply_res.before_score:
+            if not analysis.contradictions and reply_res.after_score < reply_res.before_score:
                 failures.append(
                     f"Expected readiness not to decrease after valid reply ({reply_res.before_score} -> {reply_res.after_score})."
                 )
@@ -323,6 +649,42 @@ def run_trust_benchmark(provider: str = "demo") -> TrustBenchmarkResponse:
                 case.request_text,
                 provider_override=provider,
             )
+
+        if len(analysis.superseded_items) < case.min_superseded:
+            failures.append(
+                f"Expected >= {case.min_superseded} superseded items, got {len(analysis.superseded_items)}."
+            )
+
+        active_confirmed_req = [
+            i.text.lower()
+            for i in analysis.items
+            if i.status == "confirmed" and getattr(i, "polarity", "required") != "excluded"
+        ]
+        active_confirmed_chk = [
+            f"{c.summary} {c.quote or ''}".lower()
+            for c in analysis.checklist
+            if c.status == "confirmed"
+        ]
+        active_excluded_req = [
+            i.text.lower()
+            for i in analysis.items
+            if i.status == "confirmed" and getattr(i, "polarity", "required") == "excluded"
+        ]
+
+        for req_sub in case.required_confirmed_substrings:
+            sub_low = req_sub.lower()
+            if not any(sub_low in t for t in active_confirmed_req + active_confirmed_chk):
+                failures.append(f"Expected active confirmed scope to include '{req_sub}'.")
+
+        for forb_sub in case.forbidden_confirmed_substrings:
+            sub_low = forb_sub.lower()
+            if any(sub_low in t for t in active_confirmed_req):
+                failures.append(f"Forbidden/superseded text remained in active confirmed scope: '{forb_sub}'.")
+
+        for excl_sub in case.required_excluded_substrings:
+            sub_low = excl_sub.lower()
+            if not any(sub_low in t for t in active_excluded_req):
+                failures.append(f"Expected explicit exclusion containing '{excl_sub}'.")
 
         if analysis.detected_project_type != case.expected_project_type:
             failures.append(

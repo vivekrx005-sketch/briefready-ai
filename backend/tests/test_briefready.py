@@ -533,20 +533,20 @@ def test_trust_report_audit_and_rejection_reasons() -> None:
 def test_trust_report_20_request_benchmark_endpoint() -> None:
     samples_resp = client.get("/trust-report/samples")
     assert samples_resp.status_code == 200
-    assert len(samples_resp.json()) == 20
+    assert len(samples_resp.json()) >= 50
 
     bench_resp = client.post("/trust-report/benchmark")
     assert bench_resp.status_code == 200
     b = bench_resp.json()
 
-    assert b["total_tests"] == 20
-    assert b["passed_tests"] == 20
+    assert b["total_tests"] >= 50
+    assert b["passed_tests"] == b["total_tests"]
     assert b["failed_tests"] == 0
     assert b["total_claims_checked"] > 0
     assert b["total_verified_claims"] > 0
     assert b["total_rejected_claims"] > 0
     assert 0.0 < b["overall_verification_rate"] < 100.0
-    assert len(b["results"]) == 20
+    assert len(b["results"]) == b["total_tests"]
     assert all(r["passed"] for r in b["results"])
 
 
@@ -1459,3 +1459,170 @@ def test_reg_27_28_29_30_revalidation_exports_and_budget_conflict_resolution() -
     ).json()
     assert reopened["items"][0]["verification_state"] == "rejected"
     assert not any("800 university students" in line for line in reopened["final_brief"]["confirmed_scope"])
+
+
+# =====================================================================
+# MANDATORY SUPERSEDED SYNCHRONIZATION TESTS (CHAINS + EXPORTS + RELOAD)
+# =====================================================================
+
+
+def test_mandatory_budget_chain_36k_48k_55k_only_55k_actively_confirmed() -> None:
+    """₹36,000 -> ₹48,000 -> ₹55,000 keeps ONLY ₹55,000 actively confirmed without inflating readiness/counts."""
+    orig = "Build a website for my bakery. The budget is ₹36,000."
+    init = client.post("/analyze", json={"request_text": orig, "provider": "demo"}).json()
+
+    r1_txt = "Correction: our final approved budget is ₹48,000 instead of ₹36,000."
+    r1 = client.post(
+        "/analyze/reply",
+        json={
+            "original_request": orig,
+            "client_reply": r1_txt,
+            "previous_readiness_score": init["readiness"]["score"],
+            "provider": "demo",
+        },
+    ).json()
+
+    # After step 1: only ₹48,000 active, never both ₹36,000 and ₹48,000!
+    active_conf_1 = [i["text"] for i in r1["analysis"]["items"] if i["status"] == "confirmed"]
+    assert any("48,000" in t for t in active_conf_1)
+    assert not any("36,000" in t for t in active_conf_1)
+    assert r1["confirmed_after"] == r1["confirmed_before"]
+    assert r1["after_score"] == r1["before_score"]
+    assert not any("36,000" in line for line in r1["analysis"]["final_brief"]["budget_and_timeline"])
+    assert not any("36,000" in line for line in r1["analysis"]["final_brief"]["confirmed_scope"])
+
+    # Step 2: ₹48,000 -> ₹55,000
+    r2_txt = f"{r1_txt}\n\nUpdated budget: ₹55,000."
+    r2 = client.post(
+        "/analyze/reply",
+        json={
+            "original_request": orig,
+            "client_reply": r2_txt,
+            "previous_reply": r1_txt,
+            "reply_history": r1["reply_history"],
+            "previous_readiness_score": r1["after_score"],
+            "provider": "demo",
+        },
+    ).json()
+
+    active_conf_2 = [i["text"] for i in r2["analysis"]["items"] if i["status"] == "confirmed"]
+    assert any("55,000" in t for t in active_conf_2)
+    assert not any("36,000" in t or "48,000" in t for t in active_conf_2)
+    assert r2["confirmed_after"] == r1["confirmed_after"]
+    assert r2["after_score"] == r1["after_score"]
+    assert len(r2["superseded_requirements"]) >= 2
+    assert r2["analysis"]["trust_report"]["superseded_claims_count"] >= 2
+    assert not any("36,000" in c.get("quote", "") or "48,000" in c.get("quote", "") for c in r2["analysis"]["trust_report"]["verified_claims"])
+    assert not any("36,000" in line or "48,000" in line for line in r2["analysis"]["final_brief"]["budget_and_timeline"])
+    assert any("55,000" in line for line in r2["analysis"]["final_brief"]["budget_and_timeline"])
+
+    # Simulate browser reload / recalculate persistence parity
+    recalc = client.post(
+        "/brief/recalculate",
+        json={
+            "original_request": orig,
+            "client_reply": r2_txt,
+            "project_type": "website",
+            "items": r2["analysis"]["items"],
+            "contradictions": r2["analysis"]["contradictions"],
+            "vague_phrases": r2["analysis"]["vague_phrases"],
+        },
+    ).json()
+    assert not any("36,000" in i["text"] or "48,000" in i["text"] for i in recalc["items"] if i["status"] == "confirmed")
+    assert any("55,000" in i["text"] for i in recalc["items"] if i["status"] == "confirmed")
+
+
+def test_mandatory_deadline_chain_12mar_28mar_5apr_only_5apr_confirmed() -> None:
+    """12 March 2027 -> 28 March 2027 -> 5 April 2027 keeps ONLY 5 April 2027 actively confirmed."""
+    orig = "Build a website for my bakery. Deadline: 12 March 2027."
+    init = client.post("/analyze", json={"request_text": orig, "provider": "demo"}).json()
+
+    r1_txt = "Correction: revised deadline is 28 March 2027 instead of 12 March 2027."
+    r1 = client.post(
+        "/analyze/reply",
+        json={
+            "original_request": orig,
+            "client_reply": r1_txt,
+            "previous_readiness_score": init["readiness"]["score"],
+            "provider": "demo",
+        },
+    ).json()
+    active_1 = [i["text"] for i in r1["analysis"]["items"] if i["status"] == "confirmed"]
+    assert any("28 March 2027" in t for t in active_1)
+    assert not any("12 March 2027" in t for t in active_1)
+    dl_chk_1 = next(c for c in r1["analysis"]["checklist"] if c["key"] == "deadline")
+    assert "28 March 2027" in (dl_chk_1["quote"] or "")
+
+    r2_txt = f"{r1_txt}\n\nUpdated deadline: 5 April 2027."
+    r2 = client.post(
+        "/analyze/reply",
+        json={
+            "original_request": orig,
+            "client_reply": r2_txt,
+            "previous_reply": r1_txt,
+            "reply_history": r1["reply_history"],
+            "previous_readiness_score": r1["after_score"],
+            "provider": "demo",
+        },
+    ).json()
+    active_2 = [i["text"] for i in r2["analysis"]["items"] if i["status"] == "confirmed"]
+    assert any("5 April 2027" in t for t in active_2)
+    assert not any("12 March 2027" in t or "28 March 2027" in t for t in active_2)
+    dl_chk_2 = next(c for c in r2["analysis"]["checklist"] if c["key"] == "deadline")
+    assert "5 April 2027" in (dl_chk_2["quote"] or "")
+    assert r2["confirmed_after"] == init["readiness"]["confirmed_count"]
+    assert not any("12 March 2027" in line or "28 March 2027" in line for line in r2["analysis"]["final_brief"]["budget_and_timeline"])
+
+
+def test_mandatory_pages_and_platform_corrections_plus_excluded_questions_removed() -> None:
+    """Five pages -> Eight pages; Android and iOS -> iOS only; excluded items never spawn follow-up questions."""
+    # Five pages -> Eight pages
+    pages_res = client.post(
+        "/analyze/reply",
+        json={
+            "original_request": "Build a website for my bakery. The site needs five pages.",
+            "client_reply": "Correction: make it eight pages instead of five pages.",
+            "provider": "demo",
+        },
+    ).json()
+    active_pages = [i["text"].lower() for i in pages_res["analysis"]["items"] if i["status"] == "confirmed"]
+    assert any("eight pages" in t for t in active_pages)
+    assert not any("five pages" in t for t in active_pages)
+    pg_chk = next(c for c in pages_res["analysis"]["checklist"] if c["key"] == "number_of_pages")
+    assert "eight pages" in (pg_chk["quote"] or "").lower()
+
+    # Android and iOS -> iOS only
+    plat_res = client.post(
+        "/analyze/reply",
+        json={
+            "original_request": "Build a mobile app for Android and iOS.",
+            "client_reply": "Correction: switch to iOS only instead of Android and iOS.",
+            "provider": "demo",
+        },
+    ).json()
+    active_req = [
+        i["text"].lower()
+        for i in plat_res["analysis"]["items"]
+        if i["status"] == "confirmed" and i.get("polarity") != "excluded"
+    ]
+    excluded_req = [
+        i["text"].lower()
+        for i in plat_res["analysis"]["items"]
+        if i["status"] == "confirmed" and i.get("polarity") == "excluded"
+    ]
+    assert any("ios" in t for t in active_req)
+    assert not any("android and ios" in t for t in active_req)
+    assert any("android" in t for t in excluded_req)
+    assert not any("android" in d["label"].lower() and "ios" not in d["label"].lower() for d in plat_res["analysis"]["deliverables"])
+
+    # Excluded login & payments must not leave irrelevant payment/login follow-up questions
+    excl_res = client.post(
+        "/analyze",
+        json={
+            "request_text": "Build an ordering app. We do not want online payments or user login.",
+            "provider": "demo",
+        },
+    ).json()
+    q_texts = " ".join(q["question"].lower() for q in excl_res["questions"])
+    assert "login" not in q_texts
+    assert "payment" not in q_texts

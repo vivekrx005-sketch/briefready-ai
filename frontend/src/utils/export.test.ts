@@ -205,6 +205,19 @@ describe('BriefReady export and theme utilities', () => {
       '"The budget is ₹30,000." -> "Correction: our final approved budget is ₹75,000."'
     );
 
+    const clipboardPlain = formatFullBrief(draft, readiness, [], {}, 'text', {
+      projectType: 'website',
+      originalRequest: 'Build a website for my bakery.',
+      supersededItems,
+    });
+    expect(clipboardPlain).toContain('BRIEFREADY PROJECT BRIEF (READINESS: 78/100)');
+    expect(clipboardPlain).toContain('CONFIRMED EXCLUSIONS (OUT OF SCOPE)');
+    expect(clipboardPlain).toContain('SUPERSEDED CORRECTIONS');
+    expect(clipboardPlain).toContain('Approved budget: ₹75,000');
+
+    const clipboardQuestions = formatClientQuestions([], {}, 'text');
+    expect(clipboardQuestions).toContain('CLIENT QUESTIONS');
+
     expect(sanitizePdfText('Budget: ₹75,000 — 42% → 78% “ok”')).toBe(
       'Budget: INR 75,000 -- 42% -> 78% "ok"'
     );
