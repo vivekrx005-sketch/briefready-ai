@@ -164,7 +164,7 @@ npm ci
 npm run dev -- --host 127.0.0.1 --port 5173
 ```
 
-Open **http://127.0.0.1:5173/** in your browser.
+Open https://briefreadyai.vercel.app/ in your browser.
 
 ---
 
