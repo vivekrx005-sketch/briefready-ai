@@ -37,9 +37,9 @@ BriefReady AI solves this by separating **Confirmed** (verbatim-quoted), **Uncle
    - Automatically detects **Website**, **Mobile App**, **Design**, or **Other** projects with confidence score and matched signals.
    - Applies dedicated 10-item checklists for **Website**, **Mobile App**, and **Design** projects, generating contextually distinct questions and deterministic contradiction rules.
    - Supports manual project-type correction in the UI, updating the checklist and questions immediately.
-3. **Trust Report & 20-Request Live Benchmark (`POST /trust-report/benchmark`)**
+3. **Trust Report & 52-Request Live Benchmark (`POST /trust-report/benchmark`)**
    - Audits every extracted claim checked by the Evidence Validator, showing `Verified Claims`, `Rejected / Held Claims`, `Total Claims Checked`, real `Verification Rate (%)`, verbatim evidence, and rejection reasons.
-   - Includes a built-in **20-Request Automated Trust Benchmark** covering websites, mobile apps, designs, vague briefs, missing specs, contradictions, and client replies executed through the live pipeline.
+   - Includes a built-in **52-Request Automated Trust Benchmark** covering websites, mobile apps, designs, vague briefs, missing specs, contradictions, and client replies executed through the live pipeline.
 
 ---
 
