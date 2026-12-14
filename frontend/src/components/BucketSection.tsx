@@ -8,6 +8,7 @@ interface BucketSectionProps {
   onSelectItem: (item: RequirementItem) => void;
   onEditItem: (id: string, newText: string) => void;
   onMoveItem: (id: string, nextStatus: RequirementStatus) => void;
+  moveWarning?: string | null;
 }
 
 const BUCKET_META: Record<
@@ -24,7 +25,7 @@ const BUCKET_META: Record<
 > = {
   confirmed: {
     title: 'Confirmed Scope',
-    subtitle: 'Explicitly supported by word-for-word quotes from the client request',
+    subtitle: 'Explicitly supported by word-for-word quotes from client request or reply',
     border: 'border-[#E4E5E7]',
     headerBg: 'bg-emerald-50/60',
     badge: 'bg-[#14A800] text-white',
@@ -58,6 +59,7 @@ export const BucketSection: React.FC<BucketSectionProps> = ({
   onSelectItem,
   onEditItem,
   onMoveItem,
+  moveWarning,
 }) => {
   const meta = BUCKET_META[status];
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -93,6 +95,15 @@ export const BucketSection: React.FC<BucketSectionProps> = ({
         </span>
       </div>
 
+      {moveWarning && (
+        <div
+          role="alert"
+          className="border-b border-amber-200 bg-amber-50 px-5 py-2.5 text-xs font-medium text-amber-900"
+        >
+          {moveWarning}
+        </div>
+      )}
+
       <div className="divide-y divide-[#F0F1F3]">
         {items.length === 0 ? (
           <p className="px-5 py-4 text-xs text-slate-400 italic">{meta.emptyText}</p>
@@ -101,6 +112,7 @@ export const BucketSection: React.FC<BucketSectionProps> = ({
             const hasOffsets = item.quote !== null && item.start !== null && item.end !== null;
             const isSelected = activeHighlight?.sourceId === item.id;
             const isEditing = editingId === item.id;
+            const canConfirm = Boolean(item.quote && item.quote.trim().length > 0);
 
             return (
               <div
@@ -120,14 +132,24 @@ export const BucketSection: React.FC<BucketSectionProps> = ({
                       <span className="rounded-full bg-[#F2F4F7] px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-[#404145]">
                         {item.category.replace(/_/g, ' ')}
                       </span>
-                      {hasOffsets && (
-                        <span className="text-[11px] font-semibold text-[#108A00]">
-                          Click to view quote
+                      {item.conflict_status === 'conflict_detected' && (
+                        <span className="rounded-full bg-red-600 px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wide text-white">
+                          CONFLICT DETECTED
                         </span>
                       )}
-                      {status === 'confirmed' && item.userConfirmed && !item.quote && (
-                        <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-800">
-                          User-confirmed (no original quote)
+                      {item.conflict_status === 'resolved' && (
+                        <span className="rounded-full bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-[10px] font-bold uppercase text-[#108A00]">
+                          Conflict Resolved
+                        </span>
+                      )}
+                      {item.source === 'reply' && (
+                        <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold uppercase text-emerald-800">
+                          From Client Reply
+                        </span>
+                      )}
+                      {hasOffsets && (
+                        <span className="text-[11px] font-semibold text-[#108A00]">
+                          Click to locate quote
                         </span>
                       )}
                     </div>
@@ -216,7 +238,9 @@ export const BucketSection: React.FC<BucketSectionProps> = ({
                         onChange={(e) => onMoveItem(item.id, e.target.value as RequirementStatus)}
                         className="rounded-full border border-[#E4E5E7] bg-white px-2.5 py-1 text-[11px] font-semibold text-[#181818] focus:border-[#14A800] focus:outline-none cursor-pointer"
                       >
-                        <option value="confirmed">Confirmed</option>
+                        <option value="confirmed" disabled={!canConfirm}>
+                          Confirmed{!canConfirm ? ' (Needs Quote)' : ''}
+                        </option>
                         <option value="unclear">Unclear</option>
                         <option value="missing">Missing</option>
                       </select>

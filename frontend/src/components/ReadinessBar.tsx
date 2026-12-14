@@ -17,14 +17,11 @@ export const ReadinessBar: React.FC<ReadinessBarProps> = ({
   missingCount,
 }) => {
   const score = readiness.score;
-  const barColor =
-    score >= 70 ? 'bg-[#14A800]' : score >= 40 ? 'bg-amber-500' : 'bg-red-600';
-  const ringStroke =
-    score >= 70 ? '#14A800' : score >= 40 ? '#D97706' : '#DC2626';
+  const clampedScore = Math.max(0, Math.min(100, score));
 
   const radius = 26;
   const circumference = 2 * Math.PI * radius;
-  const dashOffset = circumference - (Math.max(0, Math.min(100, score)) / 100) * circumference;
+  const dashOffset = circumference - (clampedScore / 100) * circumference;
 
   return (
     <section className="rounded-2xl border border-[#E4E5E7] bg-white p-5 shadow-xs space-y-4">
@@ -33,12 +30,18 @@ export const ReadinessBar: React.FC<ReadinessBarProps> = ({
         <div className="flex items-center gap-3.5 shrink-0">
           <div className="relative h-16 w-16 flex items-center justify-center">
             <svg className="h-16 w-16 -rotate-90" viewBox="0 0 64 64">
+              <defs>
+                <linearGradient id="readinessRingGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+                  <stop offset="0%" stopColor="var(--br-accent-secondary)" />
+                  <stop offset="100%" stopColor="var(--br-accent-primary)" />
+                </linearGradient>
+              </defs>
               <circle
                 cx="32"
                 cy="32"
                 r={radius}
                 fill="none"
-                stroke="#E5E7EB"
+                className="theme-ring-track"
                 strokeWidth="6"
               />
               <circle
@@ -46,11 +49,12 @@ export const ReadinessBar: React.FC<ReadinessBarProps> = ({
                 cy="32"
                 r={radius}
                 fill="none"
-                stroke={ringStroke}
+                stroke="url(#readinessRingGrad)"
                 strokeWidth="6"
                 strokeLinecap="round"
                 strokeDasharray={circumference}
                 strokeDashoffset={dashOffset}
+                className="transition-all duration-300"
               />
             </svg>
             <span className="absolute text-sm font-extrabold font-mono text-[#181818]">
@@ -112,15 +116,15 @@ export const ReadinessBar: React.FC<ReadinessBarProps> = ({
       {/* Progress bar + Transparent Formula */}
       <div>
         <div
-          className="h-2 w-full overflow-hidden rounded-full bg-slate-100"
+          className="h-2.5 w-full overflow-hidden rounded-full bg-slate-100"
           role="progressbar"
           aria-valuenow={score}
           aria-valuemin={0}
           aria-valuemax={100}
         >
           <div
-            className={`h-full rounded-full transition-all duration-300 ${barColor}`}
-            style={{ width: `${Math.max(0, Math.min(100, score))}%` }}
+            className="theme-progress-fill h-full rounded-full transition-all duration-300"
+            style={{ width: `${clampedScore}%` }}
           />
         </div>
         <p className="mt-2 text-xs text-[#404145] leading-relaxed">{readiness.explanation}</p>

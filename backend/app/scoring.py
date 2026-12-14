@@ -1,6 +1,7 @@
 """Transparent Readiness Scoring, Prioritized Questions, Deliverables & Final Brief builder."""
 
 from app.schemas import (
+    ChecklistItem,
     ClientQuestionItem,
     ContradictionItem,
     DeliverableItem,
@@ -17,6 +18,7 @@ def build_client_questions(
     items: list[RequirementItem],
     contradictions: list[ContradictionItem],
     vague_phrases: list[VaguePhraseItem],
+    checklist: list[ChecklistItem] | None = None,
 ) -> list[ClientQuestionItem]:
     """Generate deduplicated, prioritized questions (Blocking first, then Can wait)."""
     questions: list[ClientQuestionItem] = []
@@ -46,8 +48,10 @@ def build_client_questions(
             )
         )
 
-    # Contradictions are always Blocking
+    # 1. Unresolved contradictions are always Blocking
     for c in contradictions:
+        if getattr(c, "status", "conflict_detected") == "resolved":
+            continue
         add_question(
             question=c.clarifying_question,
             priority="blocking",
@@ -55,7 +59,19 @@ def build_client_questions(
             why_it_matters=c.explanation,
         )
 
-    # Questions from Unclear and Missing items
+    # 2. Questions from project-type-specific checklist gaps/unclear items (highest domain relevance)
+    if checklist:
+        for chk in checklist:
+            if chk.status == "confirmed" or not chk.question:
+                continue
+            add_question(
+                question=chk.question,
+                priority=chk.priority,
+                category=f"{chk.project_type}:{chk.key}",
+                why_it_matters=f"Required by {chk.project_type.title()} checklist ({chk.label}).",
+            )
+
+    # 3. Questions from Unclear and Missing requirement items
     for item in items:
         if item.status == "confirmed" or not item.question:
             continue
@@ -69,9 +85,9 @@ def build_client_questions(
             suggested_default=item.suggested_default,
         )
 
-    # Extra vague-phrase clarifications that aren't already covered
+    # 4. Extra vague-phrase clarifications that aren't already covered
     for vw in vague_phrases:
-        if len(questions) >= 14:
+        if len(questions) >= 18:
             break
         add_question(
             question=vw.clarifying_question,
@@ -91,6 +107,9 @@ def _clean_deliverable_label(text: str) -> str:
     for prefix in (
         "Functional scope: ",
         "Project objective: ",
+        "Deliverable scope size: ",
+        "Design / format specification: ",
+        "Technical / platform specification: ",
         "Offline / poor-connectivity requirement needs sync scope: ",
         "Predictive / AI capability requested without data or accuracy spec: ",
         "Unfinalized decisions mentioned: ",
@@ -128,6 +147,7 @@ def build_deliverables(items: list[RequirementItem]) -> list[DeliverableItem]:
                 source_quote=item.quote,
                 start=item.start,
                 end=item.end,
+                source=item.source,
                 confidence=1.0 if is_confirmed else 0.6,
                 verification_note=(
                     "Directly supported by verbatim quote."
@@ -146,6 +166,7 @@ def build_deliverables(items: list[RequirementItem]) -> list[DeliverableItem]:
                 source_quote=None,
                 start=None,
                 end=None,
+                source=None,
                 confidence=0.0,
                 verification_note="Suggested baseline deliverable; not stated by client.",
             )
@@ -159,8 +180,9 @@ def compute_readiness(
     contradictions: list[ContradictionItem],
     questions: list[ClientQuestionItem],
     risks: list[RiskRadarItem],
+    checklist: list[ChecklistItem] | None = None,
 ) -> ReadinessBreakdown:
-    """Calculate transparent 0–100 readiness score from real extraction metrics."""
+    """Calculate transparent 0–100 readiness score from real extraction & checklist metrics."""
     confirmed = [i for i in items if i.status == "confirmed"]
     unclear = [i for i in items if i.status == "unclear"]
     missing = [i for i in items if i.status == "missing"]
@@ -171,15 +193,30 @@ def compute_readiness(
         i.category for i in unclear if i.category in REQUIREMENT_CATEGORIES
     } - confirmed_categories
 
-    # 60% weight on category coverage, 40% weight on confirmed vs total item clarity
-    category_score = (len(confirmed_categories) * 6.0) + (len(unclear_only_categories) * 2.0)
-    total_items = max(1, len(items))
-    clarity_score = (len(confirmed) / total_items) * 40.0
+    # 50% category coverage + 25% checklist coverage + 25% confirmed item ratio
+    if checklist:
+        chk_confirmed = sum(1 for c in checklist if c.status == "confirmed")
+        chk_unclear = sum(1 for c in checklist if c.status == "unclear")
+        chk_total = max(1, len(checklist))
+        category_score = (len(confirmed_categories) * 5.0) + (len(unclear_only_categories) * 1.5)
+        checklist_score = ((chk_confirmed + 0.35 * chk_unclear) / chk_total) * 25.0
+        total_items = max(1, len(items))
+        clarity_score = (len(confirmed) / total_items) * 25.0
+    else:
+        category_score = (len(confirmed_categories) * 6.0) + (len(unclear_only_categories) * 2.0)
+        checklist_score = 0.0
+        total_items = max(1, len(items))
+        clarity_score = (len(confirmed) / total_items) * 40.0
 
-    contradiction_penalty = min(15.0, len(contradictions) * 5.0)
-    blocking_penalty = min(15.0, max(0, len(blocking_q) - 1) * 3.0)
+    active_contradictions = [
+        c for c in contradictions if getattr(c, "status", "conflict_detected") != "resolved"
+    ]
+    contradiction_penalty = min(15.0, len(active_contradictions) * 5.0)
+    blocking_penalty = min(15.0, max(0, len(blocking_q) - 1) * 2.5)
 
-    raw_score = round(category_score + clarity_score - contradiction_penalty - blocking_penalty)
+    raw_score = round(
+        category_score + checklist_score + clarity_score - contradiction_penalty - blocking_penalty
+    )
     score = max(0, min(100, raw_score))
 
     missing_critical = [
@@ -189,13 +226,23 @@ def compute_readiness(
     ]
     unresolved_ambiguities = [i.text for i in unclear[:6]]
 
-    explanation = (
-        f"Score {score}/100 calculated from {len(confirmed)} confirmed items across "
-        f"{len(confirmed_categories)}/{len(REQUIREMENT_CATEGORIES)} core categories "
-        f"(+{round(category_score)} coverage, +{round(clarity_score)} clarity), "
-        f"minus penalties for {len(contradictions)} contradiction(s) (-{int(contradiction_penalty)}) "
-        f"and {len(blocking_q)} blocking question(s) (-{int(blocking_penalty)})."
-    )
+    if checklist:
+        chk_confirmed = sum(1 for c in checklist if c.status == "confirmed")
+        explanation = (
+            f"Score {score}/100 calculated from {len(confirmed)} confirmed items across "
+            f"{len(confirmed_categories)}/{len(REQUIREMENT_CATEGORIES)} core categories (+{round(category_score)}), "
+            f"{chk_confirmed}/{len(checklist)} project-checklist items confirmed (+{round(checklist_score)}), "
+            f"clarity ratio (+{round(clarity_score)}), minus penalties for {len(active_contradictions)} contradiction(s) "
+            f"(-{int(contradiction_penalty)}) and {len(blocking_q)} blocking question(s) (-{int(round(blocking_penalty))})."
+        )
+    else:
+        explanation = (
+            f"Score {score}/100 calculated from {len(confirmed)} confirmed items across "
+            f"{len(confirmed_categories)}/{len(REQUIREMENT_CATEGORIES)} core categories "
+            f"(+{round(category_score)} coverage, +{round(clarity_score)} clarity), "
+            f"minus penalties for {len(active_contradictions)} contradiction(s) (-{int(contradiction_penalty)}) "
+            f"and {len(blocking_q)} blocking question(s) (-{int(round(blocking_penalty))})."
+        )
 
     return ReadinessBreakdown(
         score=score,
@@ -233,7 +280,7 @@ def build_final_brief(
     )
 
     confirmed_scope = [
-        f'{i.text} — Evidence: "{i.quote}"' if i.quote else i.text
+        f'{i.text} — Evidence ({i.source or "original"}): "{i.quote}"' if i.quote else i.text
         for i in confirmed
     ]
     unclear_requirements = [

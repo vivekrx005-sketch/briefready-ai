@@ -16,8 +16,10 @@ def build_risk_radar(
     """Generate prioritized Scope Risk Radar entries from real analysis findings."""
     risks: list[RiskRadarItem] = []
 
-    # 1. Risks directly triggered by verified contradictions (always High)
+    # 1. Risks directly triggered by active unresolved contradictions (always High)
     for contra in contradictions:
+        if getattr(contra, "status", "conflict_detected") == "resolved":
+            continue
         risks.append(
             RiskRadarItem(
                 id=f"risk-{len(risks) + 1}",
@@ -29,6 +31,7 @@ def build_risk_radar(
                 source_quote=contra.quote_a,
                 start=contra.start_a,
                 end=contra.end_a,
+                source=contra.source_a,
             )
         )
 
@@ -68,6 +71,7 @@ def build_risk_radar(
                 source_quote=item.quote,
                 start=item.start,
                 end=item.end,
+                source=item.source,
             )
         )
 
@@ -96,6 +100,7 @@ def build_risk_radar(
                 source_quote=None,
                 start=None,
                 end=None,
+                source=None,
             )
         )
 
@@ -114,12 +119,23 @@ def build_risk_radar(
                 source_quote=first.phrase,
                 start=first.start,
                 end=first.end,
+                source=first.source,
             )
         )
 
+    # Deduplicate risks by normalized (title, evidence_or_gap)
+    deduped: list[RiskRadarItem] = []
+    seen_risks: set[tuple[str, str]] = set()
+    for r in risks:
+        key = (r.title.strip().lower(), r.evidence_or_gap.strip().lower())
+        if key in seen_risks:
+            continue
+        seen_risks.add(key)
+        deduped.append(r)
+
     # Sort High -> Medium -> Low
     rank = {"High": 0, "Medium": 1, "Low": 2}
-    risks.sort(key=lambda r: rank[r.risk_level])
-    for idx, r in enumerate(risks, start=1):
+    deduped.sort(key=lambda r: rank[r.risk_level])
+    for idx, r in enumerate(deduped, start=1):
         r.id = f"risk-{idx}"
-    return risks
+    return deduped

@@ -6,11 +6,18 @@ Never invents quotes: every returned match maps back to an exact substring
 offset in the client's original request text.
 """
 
+import math
 import re
+from collections import Counter
 from dataclasses import dataclass
 
-from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.metrics.pairwise import cosine_similarity
+try:
+    from sklearn.feature_extraction.text import TfidfVectorizer
+    from sklearn.metrics.pairwise import cosine_similarity
+
+    _HAS_SKLEARN = True
+except ImportError:
+    _HAS_SKLEARN = False
 
 from app.rules_engine import VAGUE_LEXICON, split_sentences_with_offsets
 
@@ -49,6 +56,56 @@ def _content_tokens(text: str) -> set[str]:
     }
 
 
+_EN_STOPWORDS = {
+    "i", "me", "my", "myself", "we", "our", "ours", "you", "your", "he", "she", "it",
+    "they", "them", "what", "which", "who", "this", "that", "these", "those", "am",
+    "is", "are", "was", "were", "be", "been", "being", "have", "has", "had", "do",
+    "does", "did", "a", "an", "the", "and", "but", "if", "or", "because", "as",
+    "until", "while", "of", "at", "by", "for", "with", "about", "into", "through",
+    "to", "from", "up", "down", "in", "out", "on", "off", "over", "under", "again",
+    "further", "then", "once", "here", "there", "all", "any", "both", "each", "more",
+    "most", "other", "some", "such", "no", "nor", "not", "only", "own", "same", "so",
+    "than", "too", "very", "can", "will", "just", "should", "now",
+}
+
+
+def _pure_python_tfidf_sims(docs: list[str], query: str) -> list[float]:
+    """Lightweight stdlib TF-IDF (unigrams + bigrams) + cosine similarity fallback."""
+    def _ngrams(text: str) -> list[str]:
+        tokens = [
+            t for t in re.findall(r"[a-z0-9]{2,}", text.lower()) if t not in _EN_STOPWORDS
+        ]
+        grams = list(tokens)
+        grams.extend(f"{tokens[i]} {tokens[i + 1]}" for i in range(len(tokens) - 1))
+        return grams
+
+    all_docs = docs + [query]
+    tokenized = [_ngrams(d) for d in all_docs]
+    n_docs = len(all_docs)
+    df: Counter[str] = Counter()
+    for doc_tokens in tokenized:
+        df.update(set(doc_tokens))
+
+    idf = {
+        term: math.log((1.0 + n_docs) / (1.0 + freq)) + 1.0
+        for term, freq in df.items()
+    }
+
+    def _vec(doc_tokens: list[str]) -> tuple[dict[str, float], float]:
+        tf = Counter(doc_tokens)
+        weights = {t: c * idf.get(t, 1.0) for t, c in tf.items()}
+        norm = math.sqrt(sum(w * w for w in weights.values())) or 1.0
+        return weights, norm
+
+    q_vec, q_norm = _vec(tokenized[-1])
+    sims: list[float] = []
+    for doc_tokens in tokenized[:-1]:
+        d_vec, d_norm = _vec(doc_tokens)
+        dot = sum(q_vec[t] * d_vec.get(t, 0.0) for t in q_vec)
+        sims.append(dot / (q_norm * d_norm))
+    return sims
+
+
 def evaluate_deliverable_with_ml(request_text: str, label: str) -> MLMatchResult:
     """Match a user-added or edited deliverable against original request sentences using TF-IDF."""
     cleaned_label = label.strip()
@@ -77,13 +134,16 @@ def evaluate_deliverable_with_ml(request_text: str, label: str) -> MLMatchResult
             reason="No sentences available in original request to verify against.",
         )
 
-    corpus = [s.text for s in spans] + [cleaned_label]
-    vectorizer = TfidfVectorizer(ngram_range=(1, 2), stop_words="english")
-    try:
-        tfidf = vectorizer.fit_transform(corpus)
-        sims = cosine_similarity(tfidf[-1], tfidf[:-1]).flatten()
-    except ValueError:
-        sims = [0.0] * len(spans)
+    if _HAS_SKLEARN:
+        corpus = [s.text for s in spans] + [cleaned_label]
+        vectorizer = TfidfVectorizer(ngram_range=(1, 2), stop_words="english")
+        try:
+            tfidf = vectorizer.fit_transform(corpus)
+            sims = [float(x) for x in cosine_similarity(tfidf[-1], tfidf[:-1]).flatten()]
+        except ValueError:
+            sims = [0.0] * len(spans)
+    else:
+        sims = _pure_python_tfidf_sims([s.text for s in spans], cleaned_label)
 
     label_tokens = _content_tokens(cleaned_label)
     best_idx = 0

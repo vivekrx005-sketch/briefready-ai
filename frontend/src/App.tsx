@@ -1,34 +1,118 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   analyzeRequest,
   ApiError,
   evaluateDeliverable,
   fetchEngineStatus,
+  recalculateBrief,
+  resolveBriefConflict,
+  runTrustBenchmark,
+  submitClientReply,
+  updateProjectTypeChecklist,
 } from './api/analyze';
 import { BucketSection } from './components/BucketSection';
+import { ClientReplyPanel } from './components/ClientReplyPanel';
+import { ConflictResolutionPanel } from './components/ConflictResolutionPanel';
 import { DeliverablesAndBriefPanel } from './components/DeliverablesAndBriefPanel';
+import { ProjectTypeChecklistPanel } from './components/ProjectTypeChecklistPanel';
 import { QuestionsList } from './components/QuestionsList';
 import { ReadinessBar } from './components/ReadinessBar';
 import { RequestInputPanel } from './components/RequestInputPanel';
 import { ScopeRiskRadar } from './components/ScopeRiskRadar';
+import { TrustReportPanel } from './components/TrustReportPanel';
 import { VagueAndContradictionsPanel } from './components/VagueAndContradictionsPanel';
 import { SAMPLE_REQUESTS, SamplePreset } from './data/sampleRequests';
 import {
   AnalyzeResponse,
+  ChecklistItem,
   ClientQuestionItem,
+  ClientReplyResponse,
+  ContradictionItem,
   DeliverableItem,
   EngineStatusResponse,
   FinalBriefDraft,
   HighlightSpan,
+  ProjectType,
   ProviderChoice,
+  ReadinessBreakdown,
   RequirementItem,
   RequirementStatus,
   RiskRadarItem,
+  TrustBenchmarkResponse,
+  TrustReportSummary,
 } from './types/brief';
-import { ExportFormat, formatClientQuestions, formatFullBrief } from './utils/export';
+import {
+  downloadMarkdownBrief,
+  exportBriefToPdf,
+  ExportFormat,
+  formatClientQuestions,
+  formatFullBrief,
+} from './utils/export';
+import {
+  DEFAULT_THEME_ID,
+  loadSavedTheme,
+  THEME_LIST,
+  THEME_STORAGE_KEY,
+  ThemeId,
+  THEMES,
+} from './utils/vibes';
 
-type WorkspaceTab = 'dashboard' | 'questions' | 'risks' | 'brief';
-type TopNavSection = 'workspace' | 'evidence' | 'risks';
+type WorkspaceTab = 'dashboard' | 'questions' | 'risks' | 'brief' | 'trust';
+type TopNavSection = 'workspace' | 'evidence' | 'risks' | 'reply' | 'trust';
+
+const STORAGE_KEY = 'briefready_round3_workspace_v1';
+const SAVED_BRIEFS_KEY = 'briefready_round3_saved_briefs_v1';
+
+interface PersistedWorkspace {
+  inputText: string;
+  analysedText: string | null;
+  analysis: AnalyzeResponse | null;
+  items: RequirementItem[];
+  checklist: ChecklistItem[];
+  contradictions: ContradictionItem[];
+  questions: ClientQuestionItem[];
+  risks: RiskRadarItem[];
+  deliverables: DeliverableItem[];
+  finalBrief: FinalBriefDraft | null;
+  readiness: ReadinessBreakdown | null;
+  trustReport: TrustReportSummary | null;
+  replyDraft: string;
+  replyResult: ClientReplyResponse | null;
+  lastReplyChunk: string | null;
+  checkedDeliverables: Record<string, boolean>;
+  answeredQuestions: Record<string, boolean>;
+  activeTab: WorkspaceTab;
+}
+
+interface SavedBriefEntry {
+  id: string;
+  title: string;
+  updatedAt: string;
+  projectType: ProjectType;
+  score: number;
+  workspace: PersistedWorkspace;
+}
+
+function loadSavedBriefs(): SavedBriefEntry[] {
+  try {
+    const raw = window.localStorage.getItem(SAVED_BRIEFS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as SavedBriefEntry[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function loadPersistedWorkspace(): Partial<PersistedWorkspace> | null {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (!raw) return null;
+    return JSON.parse(raw) as Partial<PersistedWorkspace>;
+  } catch {
+    return null;
+  }
+}
 
 function triggerHaptic(ms = 8): void {
   if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
@@ -63,18 +147,71 @@ function buildSyncedDeliverableLines(
 }
 
 export function App() {
-  const [inputText, setInputText] = useState<string>('');
-  const [analysedText, setAnalysedText] = useState<string | null>(null);
-  const [analysis, setAnalysis] = useState<AnalyzeResponse | null>(null);
-  const [items, setItems] = useState<RequirementItem[]>([]);
-  const [questions, setQuestions] = useState<ClientQuestionItem[]>([]);
-  const [risks, setRisks] = useState<RiskRadarItem[]>([]);
-  const [deliverables, setDeliverables] = useState<DeliverableItem[]>([]);
-  const [finalBrief, setFinalBrief] = useState<FinalBriefDraft | null>(null);
-  const [checkedDeliverables, setCheckedDeliverables] = useState<Record<string, boolean>>({});
-  const [answeredQuestions, setAnsweredQuestions] = useState<Record<string, boolean>>({});
+  const initialSaved = useMemo(() => loadPersistedWorkspace(), []);
+
+  const [inputText, setInputText] = useState<string>(initialSaved?.inputText ?? '');
+  const [analysedText, setAnalysedText] = useState<string | null>(
+    initialSaved?.analysedText ?? null
+  );
+  const [analysis, setAnalysis] = useState<AnalyzeResponse | null>(
+    initialSaved?.analysis ?? null
+  );
+  const [items, setItems] = useState<RequirementItem[]>(initialSaved?.items ?? []);
+  const [checklist, setChecklist] = useState<ChecklistItem[]>(initialSaved?.checklist ?? []);
+  const [contradictions, setContradictions] = useState<ContradictionItem[]>(
+    initialSaved?.contradictions ?? initialSaved?.analysis?.contradictions ?? []
+  );
+  const [resolvingConflictId, setResolvingConflictId] = useState<string | null>(null);
+  const [conflictError, setConflictError] = useState<string | null>(null);
+  const [questions, setQuestions] = useState<ClientQuestionItem[]>(
+    initialSaved?.questions ?? []
+  );
+  const [risks, setRisks] = useState<RiskRadarItem[]>(initialSaved?.risks ?? []);
+  const [deliverables, setDeliverables] = useState<DeliverableItem[]>(
+    initialSaved?.deliverables ?? []
+  );
+  const [finalBrief, setFinalBrief] = useState<FinalBriefDraft | null>(
+    initialSaved?.finalBrief ?? null
+  );
+  const [readiness, setReadiness] = useState<ReadinessBreakdown | null>(
+    initialSaved?.readiness ?? null
+  );
+  const [trustReport, setTrustReport] = useState<TrustReportSummary | null>(
+    initialSaved?.trustReport ?? null
+  );
+
+  // Client Reply Loop state
+  const [replyDraft, setReplyDraft] = useState<string>(initialSaved?.replyDraft ?? '');
+  const [replyResult, setReplyResult] = useState<ClientReplyResponse | null>(
+    initialSaved?.replyResult ?? null
+  );
+  const [lastReplyChunk, setLastReplyChunk] = useState<string | null>(
+    initialSaved?.lastReplyChunk ?? null
+  );
+  const [isSubmittingReply, setIsSubmittingReply] = useState(false);
+  const [replyError, setReplyError] = useState<string | null>(null);
+  const [successNotice, setSuccessNotice] = useState<string | null>(null);
+  const [savedBriefs, setSavedBriefs] = useState<SavedBriefEntry[]>(() => loadSavedBriefs());
+
+  // Trust Benchmark state
+  const [benchmark, setBenchmark] = useState<TrustBenchmarkResponse | null>(null);
+  const [isRunningBenchmark, setIsRunningBenchmark] = useState(false);
+  const [benchmarkError, setBenchmarkError] = useState<string | null>(null);
+
+  // Project-Type override state
+  const [isUpdatingProjectType, setIsUpdatingProjectType] = useState(false);
+  const [moveWarning, setMoveWarning] = useState<string | null>(null);
+
+  const [checkedDeliverables, setCheckedDeliverables] = useState<Record<string, boolean>>(
+    initialSaved?.checkedDeliverables ?? {}
+  );
+  const [answeredQuestions, setAnsweredQuestions] = useState<Record<string, boolean>>(
+    initialSaved?.answeredQuestions ?? {}
+  );
   const [activeHighlight, setActiveHighlight] = useState<HighlightSpan | null>(null);
-  const [activeTab, setActiveTab] = useState<WorkspaceTab>('dashboard');
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>(
+    initialSaved?.activeTab ?? 'dashboard'
+  );
   const [activeNav, setActiveNav] = useState<TopNavSection>('workspace');
   const [spotlightEvidence, setSpotlightEvidence] = useState(false);
   const [spotlightRight, setSpotlightRight] = useState(false);
@@ -85,17 +222,106 @@ export function App() {
   const [deliverableError, setDeliverableError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  // Backend & AI/ML engine state
+  // Backend & AI/ML engine state (never persisted with API key)
   const [engineStatus, setEngineStatus] = useState<EngineStatusResponse | null>(null);
   const [provider, setProvider] = useState<ProviderChoice>('auto');
   const [runtimeApiKey, setRuntimeApiKey] = useState<string>('');
   const [showModelSettings, setShowModelSettings] = useState(false);
+  const [theme, setTheme] = useState<ThemeId>(() => loadSavedTheme());
+  const activeTheme = THEMES[theme] ?? THEMES[DEFAULT_THEME_ID];
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch {
+      // Ignore storage errors
+    }
+  }, [theme]);
+
+  // Synchronous duplicate-submission guards
+  const isAnalyzingRef = useRef(false);
+  const isReplyingRef = useRef(false);
+  const isBenchmarkingRef = useRef(false);
+  const isRecalculatingRef = useRef(false);
 
   useEffect(() => {
     fetchEngineStatus()
       .then((status) => setEngineStatus(status))
       .catch(() => setEngineStatus(null));
   }, []);
+
+  // Persist non-sensitive workspace state across page refreshes (local browser storage only)
+  useEffect(() => {
+    try {
+      const payload: PersistedWorkspace = {
+        inputText,
+        analysedText,
+        analysis,
+        items,
+        checklist,
+        contradictions,
+        questions,
+        risks,
+        deliverables,
+        finalBrief,
+        readiness,
+        trustReport,
+        replyDraft,
+        replyResult,
+        lastReplyChunk,
+        checkedDeliverables,
+        answeredQuestions,
+        activeTab,
+      };
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+
+      if (analysedText && analysis && readiness) {
+        const entryId = analysedText.trim().slice(0, 80);
+        const title =
+          analysedText.trim().split(/[\r\n]+/)[0].slice(0, 56) || 'Untitled Brief';
+        const nextEntry: SavedBriefEntry = {
+          id: entryId,
+          title,
+          updatedAt: new Date().toISOString(),
+          projectType: analysis.project_type,
+          score: readiness.score,
+          workspace: payload,
+        };
+        setSavedBriefs((prev) => {
+          const filtered = prev.filter((item) => item.id !== entryId);
+          const updated = [nextEntry, ...filtered].slice(0, 6);
+          try {
+            window.localStorage.setItem(SAVED_BRIEFS_KEY, JSON.stringify(updated));
+          } catch {
+            // Ignore quota errors
+          }
+          return updated;
+        });
+      }
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [
+    inputText,
+    analysedText,
+    analysis,
+    items,
+    checklist,
+    contradictions,
+    questions,
+    risks,
+    deliverables,
+    finalBrief,
+    readiness,
+    trustReport,
+    replyDraft,
+    replyResult,
+    lastReplyChunk,
+    checkedDeliverables,
+    answeredQuestions,
+    activeTab,
+  ]);
 
   const flashEvidenceSpotlight = () => {
     setSpotlightEvidence(true);
@@ -107,10 +333,108 @@ export function App() {
     window.setTimeout(() => setSpotlightRight(false), 1150);
   };
 
+  const applyAnalyzeResponse = (
+    result: AnalyzeResponse,
+    targetTab: WorkspaceTab = 'dashboard'
+  ) => {
+    setAnalysis(result);
+    setItems(result.items);
+    setChecklist(result.checklist);
+    setContradictions(result.contradictions);
+    setConflictError(null);
+    setQuestions(result.questions);
+    setRisks(result.risks);
+    setDeliverables(result.deliverables);
+    setFinalBrief(result.final_brief);
+    setReadiness(result.readiness);
+    setTrustReport(result.trust_report);
+    setActiveTab(targetTab);
+  };
+
+  const highlightAndScrollToEvidence = (span: HighlightSpan) => {
+    triggerHaptic(6);
+    setActiveNav('evidence');
+    setActiveHighlight(span);
+    flashEvidenceSpotlight();
+    window.setTimeout(() => {
+      document.getElementById('evidence-viewer')?.scrollIntoView({
+        behavior: 'smooth',
+        block: 'center',
+      });
+    }, 30);
+  };
+
   const handleLoadSample = (sample: SamplePreset) => {
     triggerHaptic(8);
     setInputText(sample.text);
+    setReplyDraft(sample.suggestedReply ?? '');
     setError(null);
+    setReplyError(null);
+    setMoveWarning(null);
+  };
+
+  const handleReopenSavedBrief = (entry: SavedBriefEntry) => {
+    triggerHaptic(8);
+    const w = entry.workspace;
+    setInputText(w.inputText);
+    setAnalysedText(w.analysedText);
+    setAnalysis(w.analysis);
+    setItems(w.items);
+    setChecklist(w.checklist);
+    setContradictions(w.contradictions ?? w.analysis?.contradictions ?? []);
+    setConflictError(null);
+    setQuestions(w.questions);
+    setRisks(w.risks);
+    setDeliverables(w.deliverables);
+    setFinalBrief(w.finalBrief);
+    setReadiness(w.readiness);
+    setTrustReport(w.trustReport);
+    setReplyDraft(w.replyDraft);
+    setReplyResult(w.replyResult);
+    setLastReplyChunk(w.lastReplyChunk ?? null);
+    setCheckedDeliverables(w.checkedDeliverables ?? {});
+    setAnsweredQuestions(w.answeredQuestions ?? {});
+    setActiveTab(w.activeTab ?? 'dashboard');
+    setError(null);
+    setReplyError(null);
+    setMoveWarning(null);
+    setSuccessNotice(`Reopened locally saved brief: "${entry.title}"`);
+  };
+
+  const handleResetWorkspace = () => {
+    triggerHaptic(8);
+    setInputText('');
+    setAnalysedText(null);
+    setAnalysis(null);
+    setItems([]);
+    setChecklist([]);
+    setContradictions([]);
+    setConflictError(null);
+    setResolvingConflictId(null);
+    setQuestions([]);
+    setRisks([]);
+    setDeliverables([]);
+    setFinalBrief(null);
+    setReadiness(null);
+    setTrustReport(null);
+    setReplyDraft('');
+    setReplyResult(null);
+    setLastReplyChunk(null);
+    setCheckedDeliverables({});
+    setAnsweredQuestions({});
+    setActiveHighlight(null);
+    setError(null);
+    setReplyError(null);
+    setMoveWarning(null);
+    setSuccessNotice(null);
+    setActiveTab('dashboard');
+    setActiveNav('workspace');
+    try {
+      window.localStorage.removeItem(STORAGE_KEY);
+    } catch {
+      // Ignore
+    }
+    window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
   const runAnalysisForText = async (
@@ -118,6 +442,8 @@ export function App() {
     targetTab: WorkspaceTab = 'dashboard',
     afterAnalyze?: () => void
   ) => {
+    if (isAnalyzingRef.current) return;
+
     const trimmed = textToAnalyze.trim();
     if (!trimmed) {
       setError('Please paste a client project request before clicking Analyze Brief.');
@@ -128,9 +454,13 @@ export function App() {
       return;
     }
 
+    isAnalyzingRef.current = true;
     setIsLoading(true);
     setError(null);
     setDeliverableError(null);
+    setReplyError(null);
+    setMoveWarning(null);
+    setSuccessNotice(null);
 
     try {
       const result = await analyzeRequest(textToAnalyze, {
@@ -138,16 +468,15 @@ export function App() {
         apiKey: runtimeApiKey,
       });
       setAnalysedText(textToAnalyze);
-      setAnalysis(result);
-      setItems(result.items);
-      setQuestions(result.questions);
-      setRisks(result.risks);
-      setDeliverables(result.deliverables);
-      setFinalBrief(result.final_brief);
+      setReplyResult(null);
+      setLastReplyChunk(null);
+      applyAnalyzeResponse(result, targetTab);
       setCheckedDeliverables({});
       setAnsweredQuestions({});
       setActiveHighlight(null);
-      setActiveTab(targetTab);
+      setSuccessNotice(
+        `Brief checked (${result.readiness.confirmed_count} confirmed, ${result.readiness.unclear_count} unclear, ${result.readiness.missing_count} missing).`
+      );
       if (afterAnalyze) {
         window.setTimeout(afterAnalyze, 60);
       }
@@ -158,6 +487,7 @@ export function App() {
         setError('An unexpected error occurred while analyzing the request.');
       }
     } finally {
+      isAnalyzingRef.current = false;
       setIsLoading(false);
     }
   };
@@ -166,6 +496,111 @@ export function App() {
     triggerHaptic(12);
     setActiveNav('workspace');
     await runAnalysisForText(inputText, 'dashboard');
+  };
+
+  // Client Reply Loop handler (Feature 1)
+  const handleSubmitClientReply = async (replyText: string) => {
+    if (!analysedText || !analysis || isReplyingRef.current) return;
+
+    const cleanChunk = replyText.trim();
+    if (!cleanChunk) return;
+    if (lastReplyChunk && lastReplyChunk === cleanChunk) {
+      setReplyError(
+        'This exact client reply was just processed. Paste new answers to run another update.'
+      );
+      return;
+    }
+
+    // Support repeated client replies by preserving prior reply rounds alongside new answers
+    const previousReply = replyResult?.client_reply ?? null;
+    const combinedReply = previousReply
+      ? `${previousReply.trim()}\n\n${cleanChunk}`
+      : cleanChunk;
+
+    isReplyingRef.current = true;
+    setIsSubmittingReply(true);
+    setReplyError(null);
+    setMoveWarning(null);
+    setSuccessNotice(null);
+    triggerHaptic(10);
+
+    try {
+      const res = await submitClientReply({
+        originalRequest: analysedText,
+        clientReply: combinedReply,
+        previousReply,
+        previousReadinessScore: readiness?.score ?? analysis.readiness.score,
+        projectTypeOverride:
+          analysis.project_type !== analysis.detected_project_type
+            ? analysis.project_type
+            : null,
+        provider,
+        apiKey: runtimeApiKey,
+      });
+      setReplyResult(res);
+      setLastReplyChunk(cleanChunk);
+      applyAnalyzeResponse(res.analysis, 'dashboard');
+      setReplyDraft('');
+      setSuccessNotice(res.change_summary);
+    } catch (err) {
+      // Preserve existing analysis intact if reply submission fails
+      setReplyError(
+        err instanceof Error
+          ? err.message
+          : 'Failed to process client reply. Existing brief has been preserved.'
+      );
+    } finally {
+      isReplyingRef.current = false;
+      setIsSubmittingReply(false);
+    }
+  };
+
+  // Project-Type Manual Correction handler (Feature 2)
+  const handleChangeProjectType = async (nextType: ProjectType) => {
+    if (!analysedText || !analysis || isUpdatingProjectType) return;
+    setIsUpdatingProjectType(true);
+    setError(null);
+    setSuccessNotice(null);
+    triggerHaptic(8);
+
+    try {
+      const updated = await updateProjectTypeChecklist({
+        requestText: analysedText,
+        clientReply: replyResult?.client_reply ?? null,
+        projectType: nextType,
+        provider,
+        apiKey: runtimeApiKey,
+      });
+      applyAnalyzeResponse(updated, activeTab);
+      setSuccessNotice(`Switched checklist & questions to ${nextType.toUpperCase()}.`);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Failed to update project-type checklist.'
+      );
+    } finally {
+      setIsUpdatingProjectType(false);
+    }
+  };
+
+  // Trust Benchmark handler (Feature 3)
+  const handleRunTrustBenchmark = async () => {
+    if (isBenchmarkingRef.current) return;
+    isBenchmarkingRef.current = true;
+    setIsRunningBenchmark(true);
+    setBenchmarkError(null);
+    triggerHaptic(10);
+
+    try {
+      const res = await runTrustBenchmark();
+      setBenchmark(res);
+    } catch (err) {
+      setBenchmarkError(
+        err instanceof Error ? err.message : 'Failed to run 20-request Trust Benchmark.'
+      );
+    } finally {
+      isBenchmarkingRef.current = false;
+      setIsRunningBenchmark(false);
+    }
   };
 
   // Top Navbar Navigation Handlers
@@ -230,37 +665,166 @@ export function App() {
     });
   };
 
+  const handleNavReplyLoop = async () => {
+    triggerHaptic(10);
+    setActiveNav('reply');
+    if (analysis) {
+      setActiveTab('dashboard');
+      window.setTimeout(() => {
+        document.getElementById('client-reply-loop')?.scrollIntoView({
+          behavior: 'smooth',
+          block: 'center',
+        });
+      }, 50);
+      return;
+    }
+    const bakerySample = SAMPLE_REQUESTS[1];
+    setInputText(bakerySample.text);
+    setReplyDraft(bakerySample.suggestedReply ?? '');
+    await runAnalysisForText(bakerySample.text, 'dashboard', () => {
+      document.getElementById('client-reply-loop')?.scrollIntoView({
+        behavior: 'smooth',
+        block: 'center',
+      });
+    });
+  };
+
+  const handleNavTrustReport = () => {
+    triggerHaptic(10);
+    setActiveNav('trust');
+    setActiveTab('trust');
+    window.setTimeout(() => {
+      document.getElementById('right-workspace')?.scrollIntoView({
+        behavior: 'smooth',
+        block: 'start',
+      });
+      flashRightSpotlight();
+    }, 40);
+  };
+
   const handleSelectItem = (item: RequirementItem) => {
     if (item.quote === null || item.start === null || item.end === null) return;
-    triggerHaptic(6);
-    setActiveNav('evidence');
-    setActiveHighlight({
+    highlightAndScrollToEvidence({
       sourceId: item.id,
       start: item.start,
       end: item.end,
       quote: item.quote,
+      source: item.source ?? 'original',
     });
-    flashEvidenceSpotlight();
+  };
+
+  const syncWithBackendRecalculate = async (nextItems: RequirementItem[]) => {
+    if (!analysedText || !analysis || isRecalculatingRef.current) return;
+    isRecalculatingRef.current = true;
+    try {
+      const res = await recalculateBrief({
+        originalRequest: analysedText,
+        clientReply: replyResult?.client_reply ?? null,
+        projectType: analysis.project_type,
+        items: nextItems,
+        contradictions,
+        vaguePhrases: analysis.vague_phrases,
+      });
+      setItems(res.items);
+      setChecklist(res.checklist);
+      setQuestions(res.questions);
+      setRisks(res.risks);
+      setDeliverables(res.deliverables);
+      setReadiness(res.readiness);
+      setFinalBrief(res.final_brief);
+      setTrustReport(res.trust_report);
+    } catch {
+      // Keep local edited list if backend recalculation temporarily fails
+    } finally {
+      isRecalculatingRef.current = false;
+    }
+  };
+
+  const handleResolveConflict = async (
+    conflictId: string,
+    chosenSide: 'previous' | 'new'
+  ) => {
+    if (!analysedText || !analysis || resolvingConflictId) return;
+    setResolvingConflictId(conflictId);
+    setConflictError(null);
+    setSuccessNotice(null);
+    triggerHaptic(10);
+
+    try {
+      const res = await resolveBriefConflict({
+        originalRequest: analysedText,
+        clientReply: replyResult?.client_reply ?? null,
+        projectType: analysis.project_type,
+        items,
+        contradictions,
+        vaguePhrases: analysis.vague_phrases,
+        conflictId,
+        chosenSide,
+      });
+      setItems(res.items);
+      setChecklist(res.checklist);
+      setContradictions(res.contradictions);
+      setQuestions(res.questions);
+      setRisks(res.risks);
+      setDeliverables(res.deliverables);
+      setReadiness(res.readiness);
+      setFinalBrief(res.final_brief);
+      setTrustReport(res.trust_report);
+      setAnalysis((prev) =>
+        prev
+          ? {
+              ...prev,
+              items: res.items,
+              checklist: res.checklist,
+              contradictions: res.contradictions,
+              questions: res.questions,
+              risks: res.risks,
+              deliverables: res.deliverables,
+              readiness: res.readiness,
+              final_brief: res.final_brief,
+              trust_report: res.trust_report,
+            }
+          : prev
+      );
+      setSuccessNotice(
+        `Conflict resolved: Confirmed "${res.chosen_answer}" (Readiness now ${res.readiness.score}%).`
+      );
+    } catch (err) {
+      setConflictError(
+        err instanceof Error ? err.message : 'Failed to resolve conflict. Please try again.'
+      );
+    } finally {
+      setResolvingConflictId(null);
+    }
   };
 
   const handleEditItem = (id: string, newText: string) => {
     triggerHaptic(6);
-    setItems((prev) => prev.map((it) => (it.id === id ? { ...it, text: newText } : it)));
+    setMoveWarning(null);
+    const nextItems = items.map((it) => (it.id === id ? { ...it, text: newText } : it));
+    setItems(nextItems);
+    void syncWithBackendRecalculate(nextItems);
   };
 
   const handleMoveItem = (id: string, nextStatus: RequirementStatus) => {
     triggerHaptic(8);
-    setItems((prev) =>
-      prev.map((it) =>
-        it.id === id
-          ? {
-              ...it,
-              status: nextStatus,
-              userConfirmed: nextStatus === 'confirmed' && !it.quote ? true : it.userConfirmed,
-            }
-          : it
-      )
+    const target = items.find((it) => it.id === id);
+    if (!target) return;
+
+    // Core honesty rule: NEVER promote an unquoted assumption into Confirmed!
+    if (nextStatus === 'confirmed' && (!target.quote || !target.quote.trim())) {
+      setMoveWarning(
+        `Cannot mark "${target.text}" as Confirmed without a verbatim client quote. Paste a client reply with the client's answer first.`
+      );
+      return;
+    }
+
+    setMoveWarning(null);
+    const nextItems = items.map((it) =>
+      it.id === id ? { ...it, status: nextStatus } : it
     );
+    setItems(nextItems);
+    void syncWithBackendRecalculate(nextItems);
   };
 
   const syncBriefDeliverables = (
@@ -311,6 +875,7 @@ export function App() {
     try {
       const evaluated = await evaluateDeliverable({
         requestText: analysedText,
+        clientReply: replyResult?.client_reply ?? null,
         label,
         deliverableId: customId,
         provider,
@@ -358,6 +923,7 @@ export function App() {
     try {
       const evaluated = await evaluateDeliverable({
         requestText: analysedText,
+        clientReply: replyResult?.client_reply ?? null,
         label,
         deliverableId: id,
         provider,
@@ -418,87 +984,51 @@ export function App() {
   const unclearItems = useMemo(() => items.filter((i) => i.status === 'unclear'), [items]);
   const missingItems = useMemo(() => items.filter((i) => i.status === 'missing'), [items]);
 
-  const liveReadiness = useMemo(() => {
-    if (!analysis) return null;
-    const blockingCount = questions.filter((q) => q.priority === 'blocking').length;
-    if (
-      confirmedItems.length === analysis.readiness.confirmed_count &&
-      unclearItems.length === analysis.readiness.unclear_count &&
-      missingItems.length === analysis.readiness.missing_count &&
-      blockingCount === analysis.readiness.blocking_question_count &&
-      risks.length === analysis.readiness.risk_count
-    ) {
-      return analysis.readiness;
-    }
-    const total = Math.max(1, items.length);
-    const updatedScore = Math.max(
-      0,
-      Math.min(100, Math.round((confirmedItems.length / total) * 100))
-    );
-    return {
-      ...analysis.readiness,
-      score: updatedScore,
-      confirmed_count: confirmedItems.length,
-      unclear_count: unclearItems.length,
-      missing_count: missingItems.length,
-      blocking_question_count: blockingCount,
-      risk_count: risks.length,
-      explanation: `Live updated: ${confirmedItems.length} confirmed, ${unclearItems.length} unclear, ${missingItems.length} missing, ${blockingCount} blocking questions, ${risks.length} risks.`,
-    };
-  }, [
-    analysis,
-    items.length,
-    confirmedItems.length,
-    unclearItems.length,
-    missingItems.length,
-    questions,
-    risks.length,
-  ]);
+  const liveReadiness = readiness ?? analysis?.readiness ?? null;
 
   const handleUpdateBriefSection = (key: keyof FinalBriefDraft, value: string | string[]) => {
     setFinalBrief((prev) => (prev ? { ...prev, [key]: value } : prev));
   };
 
   const navPillClass = (active: boolean) =>
-    `haptic-btn relative rounded-full px-3.5 py-1.5 text-xs font-semibold cursor-pointer ${
+    `haptic-btn relative rounded-full px-3.5 py-1.5 text-xs font-semibold cursor-pointer border ${
       active
-        ? 'bg-[#181818] text-white shadow-xs'
-        : 'text-[#62646A] hover:bg-[#F2F4F7] hover:text-[#181818]'
+        ? 'theme-active-pill border-transparent'
+        : 'border-transparent text-[var(--br-text-secondary)] hover:bg-[var(--br-accent-soft)] hover:border-[var(--br-border)] hover:text-[var(--br-text-primary)]'
     }`;
 
+  const showRightTrustViewWithoutAnalysis = !analysis && activeTab === 'trust';
+
   return (
-    <div className="min-h-screen flex flex-col bg-[#F7F8FA] text-[#181818]">
-      {/* Fiverr / Upwork-inspired Sticky White Navbar with Interactive Haptic Navigation */}
-      <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-[#E4E5E7]">
+    <div
+      data-theme={theme}
+      className="theme-shell min-h-screen flex flex-col transition-colors duration-300"
+    >
+      {/* Sticky Header with Navigation & Engine Controls */}
+      <header className="theme-header sticky top-0 z-30 backdrop-blur-md border-b">
         <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-4 lg:gap-6">
+          <div className="flex items-center gap-4 lg:gap-5">
             <button
               type="button"
-              onClick={() => {
-                triggerHaptic(8);
-                setAnalysis(null);
-                setAnalysedText(null);
-                setActiveNav('workspace');
-                window.scrollTo({ top: 0, behavior: 'smooth' });
-              }}
-              className="haptic-btn flex items-center gap-2.5 cursor-pointer"
-              title="Return to BriefReady Home"
+              onClick={handleResetWorkspace}
+              className="haptic-btn flex items-center gap-2.5 cursor-pointer rounded-xl px-1 py-0.5"
+              title="Reset BriefReady Workspace"
             >
-              <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#14A800] text-sm font-extrabold text-white shadow-xs">
+              <span className={`flex h-8 w-8 items-center justify-center rounded-lg text-sm font-extrabold ${activeTheme.stepBadgeClass}`}>
                 B
               </span>
-              <span className="text-xl font-extrabold tracking-tight text-[#181818]">
-                BriefReady<span className="text-[#14A800]">.</span>
+              <span className="text-xl font-extrabold tracking-tight text-[var(--br-text-primary)]">
+                BriefReady<span className={activeTheme.featureTitleClass}>.</span>
               </span>
             </button>
 
-            <nav aria-label="Primary navigation" className="hidden md:flex items-center gap-1.5">
+            <nav aria-label="Primary navigation" className="hidden md:flex items-center gap-1">
               <button
                 type="button"
                 onClick={handleNavBriefWorkspace}
                 className={navPillClass(activeNav === 'workspace')}
               >
-                Brief Workspace
+                Workspace
               </button>
 
               <button
@@ -506,7 +1036,15 @@ export function App() {
                 onClick={() => void handleNavEvidenceVerifier()}
                 className={navPillClass(activeNav === 'evidence')}
               >
-                Evidence Verifier
+                Evidence
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void handleNavReplyLoop()}
+                className={navPillClass(activeNav === 'reply')}
+              >
+                Reply Loop
               </button>
 
               <button
@@ -515,7 +1053,7 @@ export function App() {
                 className={navPillClass(activeNav === 'risks')}
               >
                 <span className="inline-flex items-center gap-1.5">
-                  Scope Risk Radar
+                  Risk Radar
                   {risks.length > 0 && (
                     <span
                       className={`rounded-full px-1.5 py-0.2 text-[10px] font-bold ${
@@ -532,6 +1070,14 @@ export function App() {
 
               <button
                 type="button"
+                onClick={handleNavTrustReport}
+                className={navPillClass(activeNav === 'trust')}
+              >
+                Trust Report
+              </button>
+
+              <button
+                type="button"
                 onClick={() => {
                   triggerHaptic(8);
                   setShowTeamModal(true);
@@ -544,13 +1090,23 @@ export function App() {
           </div>
 
           <div className="flex items-center gap-2 text-xs">
+            {analysis && (
+              <button
+                type="button"
+                onClick={handleResetWorkspace}
+                className="haptic-btn hidden sm:inline-flex rounded-full border border-[var(--br-border)] bg-[var(--br-card)] px-3 py-1.5 text-xs font-semibold text-[var(--br-text-primary)] hover:border-[var(--br-border-strong)] cursor-pointer"
+              >
+                New Brief
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => {
                 triggerHaptic(8);
                 setShowModelSettings((prev) => !prev);
               }}
-              className="haptic-btn inline-flex items-center gap-2 rounded-full border border-[#E4E5E7] bg-[#F7F8FA] hover:border-[#14A800] px-3.5 py-1.5 font-semibold text-[#181818] cursor-pointer"
+              className="haptic-btn inline-flex items-center gap-2 rounded-full border border-[var(--br-border)] bg-[var(--br-card)] px-3.5 py-1.5 font-semibold text-[var(--br-text-primary)] hover:border-[var(--br-border-strong)] cursor-pointer"
             >
               <span
                 className={`h-2 w-2 rounded-full ${
@@ -585,20 +1141,27 @@ export function App() {
         </div>
 
         {/* Mobile Quick Navigation Strip */}
-        <div className="md:hidden border-t border-[#F0F1F3] bg-white px-4 py-2 flex items-center gap-1.5 overflow-x-auto">
+        <div className="md:hidden border-t border-[var(--br-border)] bg-[var(--br-bg-secondary)] px-4 py-2 flex items-center gap-1.5 overflow-x-auto">
           <button
             type="button"
             onClick={handleNavBriefWorkspace}
             className={`${navPillClass(activeNav === 'workspace')} shrink-0`}
           >
-            Brief Workspace
+            Workspace
           </button>
           <button
             type="button"
             onClick={() => void handleNavEvidenceVerifier()}
             className={`${navPillClass(activeNav === 'evidence')} shrink-0`}
           >
-            Evidence Verifier
+            Evidence
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleNavReplyLoop()}
+            className={`${navPillClass(activeNav === 'reply')} shrink-0`}
+          >
+            Reply Loop
           </button>
           <button
             type="button"
@@ -606,6 +1169,13 @@ export function App() {
             className={`${navPillClass(activeNav === 'risks')} shrink-0`}
           >
             Risk Radar {risks.length > 0 ? `(${risks.length})` : ''}
+          </button>
+          <button
+            type="button"
+            onClick={handleNavTrustReport}
+            className={`${navPillClass(activeNav === 'trust')} shrink-0`}
+          >
+            Trust Report
           </button>
           <button
             type="button"
@@ -642,7 +1212,7 @@ export function App() {
               {(provider === 'gemini' || provider === 'claude' || provider === 'auto') && (
                 <div className="flex-1 min-w-[220px] max-w-md">
                   <label className="block text-[11px] font-bold text-[#404145] mb-1">
-                    Optional Runtime API Key (session only, never stored)
+                    Optional Runtime API Key (memory only, never stored)
                   </label>
                   <input
                     type="password"
@@ -659,7 +1229,8 @@ export function App() {
               )}
 
               <p className="text-[11px] text-[#62646A]">
-                <strong className="text-[#181818]">scikit-learn TF-IDF</strong> verifies added deliverables & falls back cleanly whenever an AI key is unavailable.
+                <strong className="text-[#181818]">scikit-learn TF-IDF</strong> verifies added
+                deliverables & falls back cleanly whenever an AI key is unavailable.
               </p>
             </div>
           </div>
@@ -679,10 +1250,10 @@ export function App() {
             <div className="flex items-start justify-between gap-3">
               <div>
                 <span className="rounded-full bg-emerald-50 px-2.5 py-0.5 text-[11px] font-bold text-[#108A00]">
-                  We Code Coders • Round 2
+                  We Code Coders • Round 3 Final
                 </span>
                 <h2 className="mt-1.5 text-lg font-extrabold text-[#181818]">
-                  Team Innovexa — BriefReady Architecture
+                  Team Innovexa — BriefReady AI
                 </h2>
               </div>
               <button
@@ -698,32 +1269,33 @@ export function App() {
             </div>
 
             <p className="text-xs text-[#404145] leading-relaxed">
-              BriefReady enforces an evidence-first pipeline so software teams never treat guesses as client-confirmed scope.
+              BriefReady enforces an evidence-first pipeline: if the client did not say it, it is
+              never presented as a confirmed fact.
             </p>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
               <div className="rounded-xl border border-[#E4E5E7] bg-[#F7F8FA] p-3">
-                <p className="font-bold text-[#181818]">1. Rules & ML Engine</p>
+                <p className="font-bold text-[#181818]">1. Client Reply Loop</p>
                 <p className="mt-0.5 text-[#62646A]">
-                  Python rules + scikit-learn TF-IDF semantic matcher + optional Gemini/Claude.
+                  Re-analyzes client answers, preserves original text, and tracks Missing → Confirmed transitions.
                 </p>
               </div>
               <div className="rounded-xl border border-[#E4E5E7] bg-[#F7F8FA] p-3">
-                <p className="font-bold text-[#181818]">2. Evidence Validator</p>
+                <p className="font-bold text-[#181818]">2. Project-Type Checklists</p>
                 <p className="mt-0.5 text-[#62646A]">
-                  Verifies quotes word-for-word; demotes unverified claims to Unclear.
+                  Separate 10-point checklists & contradiction rules for Website, Mobile App, and Design.
                 </p>
               </div>
               <div className="rounded-xl border border-[#E4E5E7] bg-[#F7F8FA] p-3">
-                <p className="font-bold text-[#181818]">3. Scope Risk Radar</p>
+                <p className="font-bold text-[#181818]">3. Live Trust Report</p>
                 <p className="mt-0.5 text-[#62646A]">
-                  Flags offline conflicts, unfinalized hardware, and missing sign-off rules.
+                  Real claim verification/rejection rates plus a 20-request live pipeline benchmark.
                 </p>
               </div>
               <div className="rounded-xl border border-[#E4E5E7] bg-[#F7F8FA] p-3">
-                <p className="font-bold text-[#181818]">4. Live Milestones</p>
+                <p className="font-bold text-[#181818]">4. Scope Risk & Export</p>
                 <p className="mt-0.5 text-[#62646A]">
-                  Every added deliverable is verified against the original text in real time.
+                  Pre-contract risk radar plus Markdown & PDF export with full quote traceability.
                 </p>
               </div>
             </div>
@@ -734,68 +1306,225 @@ export function App() {
                 onClick={() => {
                   triggerHaptic(10);
                   setShowTeamModal(false);
+                  handleNavTrustReport();
+                }}
+                className="haptic-btn rounded-full border border-[#E4E5E7] px-4 py-2 text-xs font-semibold text-[#181818] hover:bg-slate-50 cursor-pointer"
+              >
+                Open Trust Report
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  triggerHaptic(10);
+                  setShowTeamModal(false);
                   void handleNavScopeRiskRadar();
                 }}
                 className="haptic-btn rounded-full bg-[#14A800] px-4 py-2 text-xs font-semibold text-white hover:bg-[#108A00] cursor-pointer"
               >
-                Try AquaShare Demo Now →
+                Try AquaShare Demo →
               </button>
             </div>
           </div>
         </div>
       )}
 
-      {/* Hero Strip (shown cleanly before first analysis) */}
-      {!analysis && (
-        <section className="bg-gradient-to-br from-[#001E00] via-[#0B3B17] to-[#13544E] text-white">
-          <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8 py-8 sm:py-10">
-            <div className="max-w-3xl">
-              <span className="inline-flex items-center gap-1.5 rounded-full bg-white/10 px-3 py-1 text-[11px] font-semibold text-emerald-200 mb-3">
-                Evidence-First Project Scoping
-              </span>
-              <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight leading-tight">
-                Turn vague client messages into verified, client-ready project briefs.
-              </h1>
-              <p className="mt-2.5 text-sm text-emerald-100/90 leading-relaxed">
-                Separate confirmed quotes from vague assumptions, surface hidden scope risks before signing a contract, and export prioritized client questions in seconds.
-              </p>
-
-              {/* 3-Step Interactive Marketplace Flow Strip */}
-              <div className="mt-5 grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
-                <button
-                  type="button"
-                  onClick={() =>
-                    document.getElementById('client-request-input')?.focus()
-                  }
-                  className="haptic-btn text-left rounded-xl bg-white/10 hover:bg-white/15 backdrop-blur-xs px-3.5 py-2.5 border border-white/10 cursor-pointer"
-                >
-                  <span className="font-bold text-emerald-300">01. Paste Request</span>
-                  <p className="mt-0.5 text-emerald-50/80">Drop any raw email, chat, or RFP note.</p>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void handleNavEvidenceVerifier()}
-                  className="haptic-btn text-left rounded-xl bg-white/10 hover:bg-white/15 backdrop-blur-xs px-3.5 py-2.5 border border-white/10 cursor-pointer"
-                >
-                  <span className="font-bold text-emerald-300">02. Verify Quotes & Risks</span>
-                  <p className="mt-0.5 text-emerald-50/80">Every fact requires word-for-word proof.</p>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void handleNavScopeRiskRadar()}
-                  className="haptic-btn text-left rounded-xl bg-white/10 hover:bg-white/15 backdrop-blur-xs px-3.5 py-2.5 border border-white/10 cursor-pointer"
-                >
-                  <span className="font-bold text-emerald-300">03. Scope Risk Radar</span>
-                  <p className="mt-0.5 text-emerald-50/80">Spot conflicts & finalize milestones.</p>
-                </button>
-              </div>
+      {/* Theme Selector Bar + Hero Showcase */}
+      <section className={`transition-colors duration-300 ${activeTheme.heroSectionClass}`}>
+        <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8 pt-5 pb-6">
+          {/* Interactive 3-Theme Selector Cards */}
+          <div
+            role="radiogroup"
+            aria-label="Select visual theme"
+            className="mb-6 flex flex-col sm:flex-row items-stretch sm:items-center justify-center gap-2.5"
+          >
+            <span className={`text-xs font-semibold self-center sm:mr-1 ${activeTheme.subtitleClass}`}>
+              Visual Theme:
+            </span>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 w-full sm:w-auto">
+              {THEME_LIST.map((item) => {
+                const isSelected = theme === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={isSelected}
+                    onClick={() => {
+                      triggerHaptic(8);
+                      setTheme(item.id);
+                    }}
+                    className={`haptic-btn flex items-center justify-between gap-3 rounded-xl px-3.5 py-2 text-left cursor-pointer border transition-all duration-200 ${
+                      isSelected
+                        ? `${item.primaryBtnClass} border-transparent ring-2 ring-white/25`
+                        : 'border-[var(--br-border)] bg-[var(--br-card)]/85 text-[var(--br-text-primary)] hover:border-[var(--br-border-strong)]'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <span
+                        className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg border border-white/20 shadow-xs"
+                        style={{
+                          background: `linear-gradient(135deg, ${item.swatches.bg} 0%, ${item.swatches.primary} 55%, ${item.swatches.secondaryAccent} 100%)`,
+                        }}
+                      />
+                      <div className="min-w-0">
+                        <span className="block text-xs font-bold leading-tight truncate">
+                          {item.label}
+                        </span>
+                        <span
+                          className={`block text-[10px] truncate ${
+                            isSelected ? 'opacity-90' : 'text-[var(--br-text-secondary)]'
+                          }`}
+                        >
+                          {item.tagline}
+                        </span>
+                      </div>
+                    </div>
+                    {isSelected && (
+                      <span className="rounded-full bg-black/25 px-2 py-0.5 text-[9px] font-extrabold uppercase tracking-wider shrink-0">
+                        Active
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
             </div>
           </div>
-        </section>
-      )}
+
+          {!analysis && !showRightTrustViewWithoutAnalysis && (
+            <div className="space-y-8 pb-4">
+              {/* Hero Two-Column Layout */}
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-center">
+                <div className="lg:col-span-7 space-y-4">
+                  <p className={`text-xs font-bold uppercase tracking-[0.2em] ${activeTheme.eyebrowStyle}`}>
+                    CODECRAFTERS INDIA 2026
+                  </p>
+                  <h1 className={`text-5xl sm:text-6xl font-extrabold tracking-tight leading-none ${activeTheme.titleGradientClass}`}>
+                    BriefReady
+                  </h1>
+                  <p className={`max-w-xl text-sm sm:text-base leading-relaxed ${activeTheme.subtitleClass}`}>
+                    Vague client requests cause late projects and angry invoices. Paste the request
+                    here and BriefReady turns it into a checked, editable brief. Every confirmed
+                    point shows the exact words it came from, so you always know what the client
+                    really said.
+                  </p>
+
+                  <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                    {['No sign-in needed', 'Works without an API key', 'You approve every brief'].map(
+                      (pill) => (
+                        <span
+                          key={pill}
+                          className={`rounded-full px-3.5 py-1.5 text-xs font-medium ${activeTheme.chipClass}`}
+                        >
+                          {pill}
+                        </span>
+                      )
+                    )}
+                  </div>
+                </div>
+
+                {/* Circular Neon Portrait Visual */}
+                <div className="lg:col-span-5 flex justify-center lg:justify-end">
+                  <div className={`w-56 h-56 sm:w-64 sm:h-64 ${activeTheme.ringGlowClass}`}>
+                    <div
+                      className="w-full h-full rounded-full overflow-hidden"
+                      style={{ backgroundColor: activeTheme.swatches.bg }}
+                    >
+                      <img
+                        src="/hero-neon.jpg"
+                        alt="Holographic BriefReady project brief emblem with verified scope badges"
+                        className="w-full h-full object-cover"
+                      />
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* 4-Step Process Cards: Paste -> Review -> Edit -> Share */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+                {[
+                  {
+                    num: '1',
+                    title: 'Paste',
+                    body: "Copy the client's message exactly as they wrote it, including any greeting or extra detail. Do not tidy it up first.",
+                    onClick: () => document.getElementById('client-request-input')?.focus(),
+                  },
+                  {
+                    num: '2',
+                    title: 'Review',
+                    body: 'BriefReady sorts every point into Confirmed, Unclear or Missing, and shows the exact words each point came from.',
+                    onClick: () => void handleNavEvidenceVerifier(),
+                  },
+                  {
+                    num: '3',
+                    title: 'Edit',
+                    body: 'Fill the gaps in the brief with the Client Reply Loop. Anything unknown stays Unclear or Missing, so nothing is guessed.',
+                    onClick: () => void handleNavReplyLoop(),
+                  },
+                  {
+                    num: '4',
+                    title: 'Share',
+                    body: 'Copy or download the brief, checklist or client questions as Markdown or PDF. BriefReady never sends anything for you.',
+                    onClick: () => void handleNavScopeRiskRadar(),
+                  },
+                ].map((step) => (
+                  <button
+                    key={step.num}
+                    type="button"
+                    onClick={step.onClick}
+                    className={`haptic-btn text-left p-5 cursor-pointer flex flex-col gap-2.5 ${activeTheme.cardClass}`}
+                  >
+                    <div className="flex items-center gap-2.5">
+                      <span
+                        className={`flex h-7 w-7 items-center justify-center rounded-full text-xs font-extrabold shrink-0 ${activeTheme.stepBadgeClass}`}
+                      >
+                        {step.num}
+                      </span>
+                      <span className="text-sm font-bold">{step.title}</span>
+                    </div>
+                    <p className={`text-xs leading-relaxed ${activeTheme.subtitleClass}`}>
+                      {step.body}
+                    </p>
+                  </button>
+                ))}
+              </div>
+
+              {/* 4 Feature Highlight Cards */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+                {[
+                  {
+                    title: 'Quote-checked',
+                    body: 'Every confirmed point must match words that are really in the request. If a quote cannot be found, it is never treated as confirmed.',
+                  },
+                  {
+                    title: 'Vague-word detector',
+                    body: 'Words such as "modern", "quick", "ASAP" and "all features" mean different things to different people and are flagged automatically.',
+                  },
+                  {
+                    title: 'Missing decisions',
+                    body: 'Every project needs a deadline, a clear scope, an owner for the content, and a project-type checklist before development begins.',
+                  },
+                  {
+                    title: 'Editable brief',
+                    body: 'The result is a brief you can change before you use it. Copy it, download it as .md, or export a client-ready .pdf.',
+                  },
+                ].map((feat) => (
+                  <div key={feat.title} className={`p-5 space-y-2 ${activeTheme.cardClass}`}>
+                    <h3 className={`text-sm font-bold ${activeTheme.featureTitleClass}`}>
+                      {feat.title}
+                    </h3>
+                    <p className={`text-xs leading-relaxed ${activeTheme.subtitleClass}`}>
+                      {feat.body}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      </section>
 
       {/* Main Responsive Workspace */}
-      <main id="workspace-top" className="scroll-mt-20 flex-1 mx-auto w-full max-w-7xl px-4 sm:px-6 lg:px-8 py-6">
+      <main id="workspace-top" className="vibe-workspace scroll-mt-20 flex-1 mx-auto w-full max-w-7xl px-4 sm:px-6 lg:px-8 py-6">
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           {/* Left Sticky Column: Composer + Evidence Viewer */}
           <div className="lg:col-span-5 lg:sticky lg:top-20">
@@ -803,6 +1532,7 @@ export function App() {
               inputText={inputText}
               onInputChange={setInputText}
               analysedText={analysedText}
+              clientReplyText={replyResult?.client_reply ?? null}
               vaguePhrases={analysis?.vague_phrases ?? []}
               activeHighlight={activeHighlight}
               spotlightEvidence={spotlightEvidence}
@@ -817,16 +1547,89 @@ export function App() {
             />
           </div>
 
-          {/* Right Column: Sample Catalog OR Structured Workspace */}
+          {/* Right Column: Sample Catalog OR Trust Report OR Structured Workspace */}
           <div
             id="right-workspace"
             className={`scroll-mt-20 lg:col-span-7 space-y-4 rounded-2xl transition-all ${
               spotlightRight ? 'section-spotlight-active ring-2 ring-[#14A800]/50 p-1 -m-1' : ''
             }`}
           >
-            {!analysis || !liveReadiness || !finalBrief ? (
-              <section className="space-y-4">
+            {savedBriefs.length > 0 && !showRightTrustViewWithoutAnalysis && (
+              <div className="rounded-2xl border border-[#E4E5E7] bg-white px-4 py-3 shadow-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                  <span className="text-[11px] font-bold uppercase tracking-wide text-[#404145]">
+                    Recent Local Briefs
+                  </span>
+                  <span className="text-[10px] text-slate-500">
+                    Stored locally in this browser (no cloud database)
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {savedBriefs.map((entry) => {
+                    const isCurrent = analysedText?.trim().slice(0, 80) === entry.id;
+                    return (
+                      <button
+                        key={entry.id}
+                        type="button"
+                        onClick={() => handleReopenSavedBrief(entry)}
+                        className={`rounded-full border px-3 py-1 text-[11px] font-medium transition cursor-pointer ${
+                          isCurrent
+                            ? 'border-[#14A800] bg-emerald-50 text-[#108A00] font-semibold'
+                            : 'border-[#E4E5E7] bg-[#F7F8FA] text-[#404145] hover:border-[#14A800]'
+                        }`}
+                        title={`Reopen saved brief (${entry.score}% ready)`}
+                      >
+                        {entry.title.length > 34 ? `${entry.title.slice(0, 34)}...` : entry.title}{' '}
+                        <span className="font-mono text-[10px] opacity-80">({entry.score}%)</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {successNotice && (
+              <div
+                role="status"
+                aria-live="polite"
+                className="flex items-center justify-between gap-2 rounded-2xl border border-emerald-300 bg-emerald-50 px-4 py-2.5 text-xs font-medium text-emerald-950"
+              >
+                <span>{successNotice}</span>
+                <button
+                  type="button"
+                  onClick={() => setSuccessNotice(null)}
+                  className="text-[11px] font-bold text-emerald-800 hover:underline cursor-pointer shrink-0"
+                >
+                  Dismiss
+                </button>
+              </div>
+            )}
+
+            {showRightTrustViewWithoutAnalysis ? (
+              <div className="space-y-4">
                 <div className="flex items-center justify-between">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveTab('dashboard');
+                      setActiveNav('workspace');
+                    }}
+                    className="rounded-full border border-[#E4E5E7] bg-white px-3.5 py-1.5 text-xs font-semibold text-[#181818] hover:border-[#14A800] cursor-pointer"
+                  >
+                    ← Back to Sample Briefs
+                  </button>
+                </div>
+                <TrustReportPanel
+                  trustReport={null}
+                  benchmark={benchmark}
+                  isRunningBenchmark={isRunningBenchmark}
+                  benchmarkError={benchmarkError}
+                  onRunBenchmark={handleRunTrustBenchmark}
+                />
+              </div>
+            ) : !analysis || !liveReadiness || !finalBrief ? (
+              <section className="space-y-4">
+                <div className="flex items-center justify-between gap-2">
                   <div>
                     <h2 className="text-base font-bold text-[#181818]">
                       Explore Sample Client Briefs
@@ -835,9 +1638,16 @@ export function App() {
                       Click any card below to load a realistic client message into the composer.
                     </p>
                   </div>
+                  <button
+                    type="button"
+                    onClick={handleNavTrustReport}
+                    className="haptic-btn shrink-0 rounded-full border border-[#14A800]/40 bg-emerald-50 px-3.5 py-1.5 text-xs font-bold text-[#108A00] hover:bg-emerald-100 cursor-pointer"
+                  >
+                    Run 20-Test Trust Report →
+                  </button>
                 </div>
 
-                {/* Fiverr Gig / Upwork Project Catalog Grid */}
+                {/* Sample Preset Cards */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                   {SAMPLE_REQUESTS.map((preset) => (
                     <button
@@ -883,15 +1693,15 @@ export function App() {
                       </p>
                     </div>
                     <div className="rounded-xl bg-[#F7F8FA] p-3">
-                      <span className="font-bold text-amber-700">Conflict & Risk Detection</span>
+                      <span className="font-bold text-amber-700">Project-Type Checklists</span>
                       <p className="mt-1 text-[#62646A]">
-                        Flags contradictions and unfinalized tech dependencies early.
+                        Tailored 10-point audits for Website, Mobile App, and Design.
                       </p>
                     </div>
                     <div className="rounded-xl bg-[#F7F8FA] p-3">
-                      <span className="font-bold text-[#181818]">No Fake AI Mode</span>
+                      <span className="font-bold text-[#181818]">Trust Report Audit</span>
                       <p className="mt-1 text-[#62646A]">
-                        Runs transparently on local ML + rules when no API key is set.
+                        See every verified & rejected claim plus 20 real test cases.
                       </p>
                     </div>
                   </div>
@@ -913,7 +1723,7 @@ export function App() {
                   </div>
                 )}
 
-                {/* Upwork-style Tab Navigation with Haptics */}
+                {/* Dashboard Tab Navigation */}
                 <nav
                   aria-label="BriefReady dashboard views"
                   className="flex flex-wrap gap-1 rounded-2xl border border-[#E4E5E7] bg-white p-1.5 shadow-xs"
@@ -921,9 +1731,13 @@ export function App() {
                   {(
                     [
                       { id: 'dashboard', label: 'Overview & Scope' },
-                      { id: 'questions', label: `Client Questions (${questions.length})` },
-                      { id: 'risks', label: `Scope Risk Radar (${risks.length})` },
-                      { id: 'brief', label: 'Milestones & Brief' },
+                      { id: 'questions', label: `Questions (${questions.length})` },
+                      { id: 'risks', label: `Risk Radar (${risks.length})` },
+                      { id: 'brief', label: 'Deliverables & Export' },
+                      {
+                        id: 'trust',
+                        label: `Trust Report (${trustReport?.verification_rate ?? 0}%)`,
+                      },
                     ] as const
                   ).map((tab) => (
                     <button
@@ -932,9 +1746,15 @@ export function App() {
                       onClick={() => {
                         triggerHaptic(8);
                         setActiveTab(tab.id);
-                        setActiveNav(tab.id === 'risks' ? 'risks' : 'workspace');
+                        setActiveNav(
+                          tab.id === 'risks'
+                            ? 'risks'
+                            : tab.id === 'trust'
+                            ? 'trust'
+                            : 'workspace'
+                        );
                       }}
-                      className={`haptic-btn flex-1 min-w-[130px] rounded-xl px-3 py-2 text-xs font-bold cursor-pointer ${
+                      className={`haptic-btn flex-1 min-w-[115px] rounded-xl px-3 py-2 text-xs font-bold cursor-pointer ${
                         activeTab === tab.id
                           ? 'bg-[#181818] text-white shadow-xs'
                           : 'text-[#62646A] hover:bg-[#F7F8FA] hover:text-[#181818]'
@@ -955,15 +1775,29 @@ export function App() {
                       missingCount={missingItems.length}
                     />
 
+                    <ProjectTypeChecklistPanel
+                      projectType={analysis.project_type}
+                      detectedProjectType={analysis.detected_project_type}
+                      confidence={analysis.project_type_confidence}
+                      reason={analysis.project_type_reason}
+                      checklist={checklist}
+                      isUpdatingType={isUpdatingProjectType}
+                      onChangeProjectType={(nextType) => void handleChangeProjectType(nextType)}
+                      onHighlightSpan={highlightAndScrollToEvidence}
+                    />
+
                     <VagueAndContradictionsPanel
                       vaguePhrases={analysis.vague_phrases}
-                      contradictions={analysis.contradictions}
-                      onHighlightSpan={(span) => {
-                        triggerHaptic(6);
-                        setActiveNav('evidence');
-                        setActiveHighlight(span);
-                        flashEvidenceSpotlight();
-                      }}
+                      contradictions={contradictions}
+                      onHighlightSpan={highlightAndScrollToEvidence}
+                    />
+
+                    <ConflictResolutionPanel
+                      contradictions={contradictions}
+                      resolvingId={resolvingConflictId}
+                      error={conflictError}
+                      onResolveConflict={handleResolveConflict}
+                      onHighlightSpan={highlightAndScrollToEvidence}
                     />
 
                     <BucketSection
@@ -973,6 +1807,7 @@ export function App() {
                       onSelectItem={handleSelectItem}
                       onEditItem={handleEditItem}
                       onMoveItem={handleMoveItem}
+                      moveWarning={moveWarning}
                     />
 
                     <BucketSection
@@ -991,6 +1826,22 @@ export function App() {
                       onSelectItem={handleSelectItem}
                       onEditItem={handleEditItem}
                       onMoveItem={handleMoveItem}
+                    />
+
+                    {/* Feature 1: Client Reply Loop right under the generated brief */}
+                    <ClientReplyPanel
+                      replyDraft={replyDraft}
+                      onReplyDraftChange={setReplyDraft}
+                      replyResult={replyResult}
+                      lastSingleReply={lastReplyChunk}
+                      suggestedSampleReply={
+                        SAMPLE_REQUESTS.find((s) => s.text.trim() === analysedText?.trim())
+                          ?.suggestedReply
+                      }
+                      isSubmitting={isSubmittingReply}
+                      error={replyError}
+                      onSubmitReply={handleSubmitClientReply}
+                      onHighlightSpan={highlightAndScrollToEvidence}
                     />
                   </div>
                 )}
@@ -1023,16 +1874,7 @@ export function App() {
                 {activeTab === 'risks' && (
                   <ScopeRiskRadar
                     risks={risks}
-                    onHighlightSpan={(span) => {
-                      triggerHaptic(6);
-                      setActiveNav('evidence');
-                      setActiveHighlight(span);
-                      flashEvidenceSpotlight();
-                      document.getElementById('evidence-viewer')?.scrollIntoView({
-                        behavior: 'smooth',
-                        block: 'center',
-                      });
-                    }}
+                    onHighlightSpan={highlightAndScrollToEvidence}
                   />
                 )}
 
@@ -1044,16 +1886,7 @@ export function App() {
                     onAddDeliverable={handleAddDeliverable}
                     onEditDeliverable={handleEditDeliverable}
                     onRemoveDeliverable={handleRemoveDeliverable}
-                    onHighlightSpan={(span) => {
-                      triggerHaptic(6);
-                      setActiveNav('evidence');
-                      setActiveHighlight(span);
-                      flashEvidenceSpotlight();
-                      document.getElementById('evidence-viewer')?.scrollIntoView({
-                        behavior: 'smooth',
-                        block: 'center',
-                      });
-                    }}
+                    onHighlightSpan={highlightAndScrollToEvidence}
                     isEvaluatingDeliverable={isEvaluatingDeliverable}
                     deliverableError={deliverableError}
                     finalBrief={finalBrief}
@@ -1070,10 +1903,57 @@ export function App() {
                         liveReadiness,
                         deliverables,
                         checkedDeliverables,
-                        exportFormat
+                        exportFormat,
+                        {
+                          projectType: analysis.project_type,
+                          originalRequest: analysedText,
+                          contradictions,
+                          replyResult,
+                        }
                       );
                       await writeToClipboard(text);
                     }}
+                    onDownloadMarkdown={() => {
+                      triggerHaptic(10);
+                      downloadMarkdownBrief(
+                        finalBrief,
+                        liveReadiness,
+                        deliverables,
+                        checkedDeliverables,
+                        {
+                          projectType: analysis.project_type,
+                          originalRequest: analysedText,
+                          contradictions,
+                          replyResult,
+                        }
+                      );
+                    }}
+                    onExportPdf={() => {
+                      triggerHaptic(10);
+                      exportBriefToPdf(
+                        finalBrief,
+                        liveReadiness,
+                        deliverables,
+                        checkedDeliverables,
+                        {
+                          projectType: analysis.project_type,
+                          originalRequest: analysedText,
+                          contradictions,
+                          replyResult,
+                        }
+                      );
+                    }}
+                  />
+                )}
+
+                {activeTab === 'trust' && (
+                  <TrustReportPanel
+                    trustReport={trustReport}
+                    benchmark={benchmark}
+                    isRunningBenchmark={isRunningBenchmark}
+                    benchmarkError={benchmarkError}
+                    onRunBenchmark={handleRunTrustBenchmark}
+                    onHighlightSpan={highlightAndScrollToEvidence}
                   />
                 )}
               </>
@@ -1082,12 +1962,12 @@ export function App() {
         </div>
       </main>
 
-      <footer className="border-t border-[#E4E5E7] bg-white py-5">
-        <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8 flex flex-wrap items-center justify-between gap-2 text-xs text-[#62646A]">
-          <p className="font-semibold text-[#181818]">
-            How it works: Every confirmed requirement is checked word-for-word against your original text.
+      <footer className="theme-footer border-t py-5">
+        <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <p className="font-semibold text-[var(--br-text-primary)]">
+            Core Rule: If the client did not say it, BriefReady never presents it as a confirmed fact.
           </p>
-          <p>BriefReady • Team Innovexa (We Code Coders Round 2)</p>
+          <p>BriefReady AI • Team Innovexa (We Code Coders Round 3 Final)</p>
         </div>
       </footer>
     </div>

@@ -1,5 +1,5 @@
-import React, { useEffect, useMemo, useRef } from 'react';
-import { HighlightSpan, VaguePhraseItem } from '../types/brief';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { EvidenceSource, HighlightSpan, VaguePhraseItem } from '../types/brief';
 import { SAMPLE_REQUESTS, SamplePreset } from '../data/sampleRequests';
 
 const MAX_CHARS = 8000;
@@ -8,6 +8,7 @@ interface RequestInputPanelProps {
   inputText: string;
   onInputChange: (value: string) => void;
   analysedText: string | null;
+  clientReplyText?: string | null;
   vaguePhrases: VaguePhraseItem[];
   activeHighlight: HighlightSpan | null;
   spotlightEvidence?: boolean;
@@ -26,22 +27,34 @@ interface TextSegment {
   isVague: boolean;
 }
 
+const ANALYSIS_STAGES = [
+  'Detecting project type & checklist...',
+  'Extracting concrete & ambiguous scope...',
+  'Verifying quotes word-for-word...',
+  'Computing Risk Radar & Readiness score...',
+];
+
 function buildTextSegments(
   text: string,
   vaguePhrases: VaguePhraseItem[],
-  activeHighlight: HighlightSpan | null
+  activeHighlight: HighlightSpan | null,
+  source: EvidenceSource
 ): TextSegment[] {
   const points = new Set<number>([0, text.length]);
+  const relevantVague = vaguePhrases.filter((vw) => (vw.source ?? 'original') === source);
 
-  for (const vw of vaguePhrases) {
+  for (const vw of relevantVague) {
     if (vw.start >= 0 && vw.end <= text.length && vw.start < vw.end) {
       points.add(vw.start);
       points.add(vw.end);
     }
   }
 
+  const highlightMatchesSource =
+    activeHighlight && (activeHighlight.source ?? 'original') === source;
+
   if (
-    activeHighlight &&
+    highlightMatchesSource &&
     activeHighlight.start >= 0 &&
     activeHighlight.end <= text.length &&
     activeHighlight.start < activeHighlight.end
@@ -59,9 +72,12 @@ function buildTextSegments(
     if (start >= end) continue;
 
     const isActiveQuote = Boolean(
-      activeHighlight && start >= activeHighlight.start && end <= activeHighlight.end
+      highlightMatchesSource &&
+        activeHighlight &&
+        start >= activeHighlight.start &&
+        end <= activeHighlight.end
     );
-    const isVague = vaguePhrases.some((vw) => start >= vw.start && end <= vw.end);
+    const isVague = relevantVague.some((vw) => start >= vw.start && end <= vw.end);
 
     segments.push({
       start,
@@ -79,6 +95,7 @@ export const RequestInputPanel: React.FC<RequestInputPanelProps> = ({
   inputText,
   onInputChange,
   analysedText,
+  clientReplyText,
   vaguePhrases,
   activeHighlight,
   spotlightEvidence = false,
@@ -89,26 +106,72 @@ export const RequestInputPanel: React.FC<RequestInputPanelProps> = ({
   error,
 }) => {
   const activeQuoteRef = useRef<HTMLElement | null>(null);
+  const [loadingStageIdx, setLoadingStageIdx] = useState(0);
   const charCount = inputText.length;
   const isOverLimit = charCount > MAX_CHARS;
   const isEmpty = inputText.trim().length === 0;
 
   useEffect(() => {
+    if (!isLoading) {
+      setLoadingStageIdx(0);
+      return;
+    }
+    const timer = window.setInterval(() => {
+      setLoadingStageIdx((prev) => (prev + 1) % ANALYSIS_STAGES.length);
+    }, 1600);
+    return () => window.clearInterval(timer);
+  }, [isLoading]);
+
+  useEffect(() => {
     if (activeHighlight && activeQuoteRef.current) {
-      activeQuoteRef.current.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      activeQuoteRef.current.scrollIntoView({ behavior: 'smooth', block: 'center' });
     }
   }, [activeHighlight]);
 
-  const segments = useMemo(() => {
+  const originalSegments = useMemo(() => {
     if (!analysedText) return [];
-    return buildTextSegments(analysedText, vaguePhrases, activeHighlight);
+    return buildTextSegments(analysedText, vaguePhrases, activeHighlight, 'original');
   }, [analysedText, vaguePhrases, activeHighlight]);
+
+  const replySegments = useMemo(() => {
+    if (!clientReplyText) return [];
+    return buildTextSegments(clientReplyText, vaguePhrases, activeHighlight, 'reply');
+  }, [clientReplyText, vaguePhrases, activeHighlight]);
 
   let attachedRef = false;
 
+  const renderSegments = (segments: TextSegment[]) =>
+    segments.map((seg) => {
+      if (seg.isActiveQuote) {
+        const shouldAttachRef = !attachedRef;
+        attachedRef = true;
+        return (
+          <mark
+            key={`${seg.start}-${seg.end}`}
+            ref={shouldAttachRef ? activeQuoteRef : undefined}
+            className="rounded bg-[#14A800]/20 px-1 py-0.5 font-semibold text-[#181818] ring-2 ring-[#14A800] quote-highlight-active"
+          >
+            {seg.text}
+          </mark>
+        );
+      }
+      if (seg.isVague) {
+        return (
+          <mark
+            key={`${seg.start}-${seg.end}`}
+            title="Vague phrase — needs clarification"
+            className="rounded-xs bg-amber-200/75 px-0.5 text-amber-950 border-b-2 border-amber-500"
+          >
+            {seg.text}
+          </mark>
+        );
+      }
+      return <React.Fragment key={`${seg.start}-${seg.end}`}>{seg.text}</React.Fragment>;
+    });
+
   return (
     <div className="space-y-4">
-      {/* Upwork-style Job Brief Composer Card */}
+      {/* Job Brief Composer Card */}
       <section className="rounded-2xl border border-[#E4E5E7] bg-white p-5 shadow-xs">
         <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
           <div>
@@ -135,7 +198,7 @@ export const RequestInputPanel: React.FC<RequestInputPanelProps> = ({
               type="button"
               onClick={() => onLoadSample(preset)}
               disabled={isLoading}
-              className="haptic-btn rounded-full border border-[#E4E5E7] bg-[#F7F8FA] hover:border-[#14A800]/50 hover:bg-emerald-50/40 px-2.5 py-1 text-[11px] font-medium text-[#404145] cursor-pointer"
+              className="haptic-btn rounded-full border border-[#E4E5E7] bg-[#F7F8FA] hover:border-[#14A800]/50 hover:bg-emerald-50/40 px-2.5 py-1 text-[11px] font-medium text-[#404145] disabled:opacity-50 cursor-pointer"
             >
               {preset.label}
             </button>
@@ -150,13 +213,21 @@ export const RequestInputPanel: React.FC<RequestInputPanelProps> = ({
           rows={9}
           value={inputText}
           onChange={(e) => onInputChange(e.target.value)}
-          placeholder='Paste the client’s email, WhatsApp message, or RFP note here — e.g. "We want an app for 1,200 families, ready in 15 days, budget ₹40,000..."'
-          className={`w-full rounded-xl border px-3.5 py-3 text-sm leading-relaxed text-[#181818] placeholder:text-slate-400 focus:outline-none focus:ring-2 transition-all ${
+          disabled={isLoading}
+          placeholder='Paste the client’s email, WhatsApp message, or RFP note here — e.g. "Build a website for my bakery..."'
+          className={`w-full rounded-xl border px-3.5 py-3 text-sm leading-relaxed text-[#181818] placeholder:text-slate-400 focus:outline-none focus:ring-2 transition-all disabled:bg-slate-50 ${
             isOverLimit
               ? 'border-red-500 focus:ring-red-200'
               : 'border-[#D5D8DC] focus:border-[#14A800] focus:ring-[#14A800]/20'
           }`}
         />
+
+        {isOverLimit && (
+          <p className="mt-1.5 text-xs font-medium text-red-600">
+            Input exceeds {MAX_CHARS.toLocaleString()} characters. Please trim{' '}
+            {(charCount - MAX_CHARS).toLocaleString()} characters before analyzing.
+          </p>
+        )}
 
         <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2.5">
@@ -172,7 +243,7 @@ export const RequestInputPanel: React.FC<RequestInputPanelProps> = ({
                 type="button"
                 onClick={() => onInputChange('')}
                 disabled={isLoading}
-                className="text-xs font-medium text-slate-400 hover:text-slate-700 cursor-pointer"
+                className="text-xs font-medium text-slate-400 hover:text-slate-700 disabled:opacity-50 cursor-pointer"
               >
                 Clear
               </button>
@@ -214,6 +285,30 @@ export const RequestInputPanel: React.FC<RequestInputPanelProps> = ({
             )}
           </button>
         </div>
+
+        {/* Multi-stage loading feedback for 5–10s AI/analysis calls */}
+        {isLoading && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="mt-3 rounded-xl border border-emerald-200 bg-emerald-50/70 px-3.5 py-2.5 text-xs"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold text-[#108A00]">
+                {ANALYSIS_STAGES[loadingStageIdx]}
+              </span>
+              <span className="text-[11px] font-mono text-emerald-700">
+                Step {loadingStageIdx + 1}/4
+              </span>
+            </div>
+            <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-100">
+              <div
+                className="theme-progress-fill h-full rounded-full transition-all duration-500"
+                style={{ width: `${((loadingStageIdx + 1) / ANALYSIS_STAGES.length) * 100}%` }}
+              />
+            </div>
+          </div>
+        )}
 
         {error && (
           <div
@@ -263,39 +358,32 @@ export const RequestInputPanel: React.FC<RequestInputPanelProps> = ({
             </span>
             {activeHighlight && (
               <span className="font-mono text-[10px] font-semibold text-[#108A00]">
-                chars {activeHighlight.start}–{activeHighlight.end}
+                {activeHighlight.source === 'reply' ? 'Reply' : 'Original'} chars{' '}
+                {activeHighlight.start}–{activeHighlight.end}
               </span>
             )}
           </div>
 
-          <div className="rounded-xl border border-[#E4E5E7] bg-[#F9FAFB] p-4 text-sm leading-7 text-[#181818] whitespace-pre-wrap break-words max-h-80 overflow-y-auto">
-            {segments.map((seg) => {
-              if (seg.isActiveQuote) {
-                const shouldAttachRef = !attachedRef;
-                attachedRef = true;
-                return (
-                  <mark
-                    key={`${seg.start}-${seg.end}`}
-                    ref={shouldAttachRef ? activeQuoteRef : undefined}
-                    className="rounded bg-[#14A800]/20 px-1 py-0.5 font-semibold text-[#181818] ring-2 ring-[#14A800] quote-highlight-active"
-                  >
-                    {seg.text}
-                  </mark>
-                );
-              }
-              if (seg.isVague) {
-                return (
-                  <mark
-                    key={`${seg.start}-${seg.end}`}
-                    title="Vague phrase — needs clarification"
-                    className="rounded-xs bg-amber-200/75 px-0.5 text-amber-950 border-b-2 border-amber-500"
-                  >
-                    {seg.text}
-                  </mark>
-                );
-              }
-              return <React.Fragment key={`${seg.start}-${seg.end}`}>{seg.text}</React.Fragment>;
-            })}
+          <div className="space-y-3">
+            <div>
+              <p className="text-[10px] font-bold uppercase tracking-wider text-slate-500 mb-1">
+                Original Client Request (Preserved)
+              </p>
+              <div className="rounded-xl border border-[#E4E5E7] bg-[#F9FAFB] p-4 text-sm leading-7 text-[#181818] whitespace-pre-wrap break-words max-h-72 overflow-y-auto">
+                {renderSegments(originalSegments)}
+              </div>
+            </div>
+
+            {clientReplyText && (
+              <div>
+                <p className="text-[10px] font-bold uppercase tracking-wider text-[#108A00] mb-1">
+                  Client Reply Evidence
+                </p>
+                <div className="rounded-xl border border-emerald-200 bg-emerald-50/40 p-4 text-sm leading-7 text-[#181818] whitespace-pre-wrap break-words max-h-56 overflow-y-auto">
+                  {renderSegments(replySegments)}
+                </div>
+              </div>
+            )}
           </div>
         </section>
       )}

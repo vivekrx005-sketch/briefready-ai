@@ -92,6 +92,7 @@ export const ScopeRiskRadar: React.FC<ScopeRiskRadarProps> = ({
                           start: risk.start!,
                           end: risk.end!,
                           quote: risk.source_quote!,
+                          source: risk.source ?? 'original',
                         })
                       }
                       className="rounded-full bg-emerald-50 px-3 py-1 text-xs font-semibold text-[#108A00] hover:bg-emerald-100 cursor-pointer"

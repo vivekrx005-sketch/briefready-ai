@@ -17,6 +17,8 @@ interface DeliverablesAndBriefPanelProps {
   exportFormat: ExportFormat;
   onFormatChange: (fmt: ExportFormat) => void;
   onCopyBrief: () => Promise<void>;
+  onDownloadMarkdown: () => void;
+  onExportPdf: () => void;
 }
 
 const BRIEF_LIST_SECTIONS: Array<{
@@ -49,6 +51,8 @@ export const DeliverablesAndBriefPanel: React.FC<DeliverablesAndBriefPanelProps>
   exportFormat,
   onFormatChange,
   onCopyBrief,
+  onDownloadMarkdown,
+  onExportPdf,
 }) => {
   const [newItemLabel, setNewItemLabel] = useState('');
   const [editingDelivId, setEditingDelivId] = useState<string | null>(null);
@@ -83,7 +87,7 @@ export const DeliverablesAndBriefPanel: React.FC<DeliverablesAndBriefPanelProps>
 
   return (
     <div className="space-y-4">
-      {/* Fiverr/Upwork Milestone-style Editable Deliverables Checklist */}
+      {/* Editable Deliverables Checklist */}
       <section className="rounded-2xl border border-[#E4E5E7] bg-white p-5 shadow-xs">
         <div className="flex flex-wrap items-center justify-between gap-2 mb-3.5">
           <div>
@@ -232,6 +236,7 @@ export const DeliverablesAndBriefPanel: React.FC<DeliverablesAndBriefPanelProps>
                               start: d.start!,
                               end: d.end!,
                               quote: d.source_quote!,
+                              source: d.source ?? 'original',
                             });
                           }
                         }}
@@ -241,7 +246,9 @@ export const DeliverablesAndBriefPanel: React.FC<DeliverablesAndBriefPanelProps>
                             : 'text-slate-600'
                         }`}
                       >
-                        <span className="font-sans font-bold text-[#108A00]">Evidence:</span>
+                        <span className="font-sans font-bold text-[#108A00]">
+                          {d.source === 'reply' ? 'Reply Evidence:' : 'Evidence:'}
+                        </span>
                         "{d.source_quote.length > 75
                           ? `${d.source_quote.slice(0, 72)}...`
                           : d.source_quote}"
@@ -263,7 +270,7 @@ export const DeliverablesAndBriefPanel: React.FC<DeliverablesAndBriefPanelProps>
         </ul>
       </section>
 
-      {/* Upwork-style Contract Brief Document */}
+      {/* Contract Brief Document & Export Controls */}
       <section className="rounded-2xl border border-[#E4E5E7] bg-white p-5 shadow-xs space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#F0F1F3] pb-3.5">
           <div>
@@ -272,7 +279,7 @@ export const DeliverablesAndBriefPanel: React.FC<DeliverablesAndBriefPanelProps>
             </span>
             <h3 className="text-sm font-bold text-[#181818]">Editable Final Brief</h3>
             <p className="text-xs text-[#62646A]">
-              Live-synced with your milestones. Edit any section and export as Plain Text or Markdown.
+              Live-synced with your milestones and client reply updates. Copy or export as Markdown (.md) or PDF (.pdf).
             </p>
           </div>
 
@@ -302,9 +309,23 @@ export const DeliverablesAndBriefPanel: React.FC<DeliverablesAndBriefPanelProps>
             <button
               type="button"
               onClick={handleCopy}
-              className="rounded-full bg-[#181818] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[#303030] transition-colors cursor-pointer"
+              className="rounded-full bg-[#181818] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#303030] transition-colors cursor-pointer"
             >
-              {copied ? 'Copied brief!' : 'Copy brief'}
+              {copied ? 'Copied brief!' : 'Copy'}
+            </button>
+            <button
+              type="button"
+              onClick={onDownloadMarkdown}
+              className="rounded-full border border-[#D5D8DC] bg-white px-3.5 py-1.5 text-xs font-semibold text-[#181818] hover:border-[#14A800] transition-colors cursor-pointer"
+            >
+              Download .md
+            </button>
+            <button
+              type="button"
+              onClick={onExportPdf}
+              className="rounded-full bg-[#14A800] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#108A00] transition-colors cursor-pointer"
+            >
+              Export PDF
             </button>
           </div>
         </div>

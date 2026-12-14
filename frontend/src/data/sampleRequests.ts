@@ -5,6 +5,7 @@ export interface SamplePreset {
   subtitle: string;
   meta: string;
   text: string;
+  suggestedReply?: string;
 }
 
 export const AQUASHARE_SAMPLE =
@@ -20,12 +21,29 @@ export const SAMPLE_REQUESTS: SamplePreset[] = [
     text: AQUASHARE_SAMPLE,
   },
   {
-    id: 'vague',
-    label: 'Vague Startup Website',
-    tag: 'Low Clarity',
-    subtitle: 'Short message packed with subjective terms ("modern", "fast", "scalable")',
-    meta: 'No budget • No deadline',
-    text: 'Build a modern, user-friendly website quickly. Should be fast, scalable, and affordable with nice features.',
+    id: 'bakery-reply',
+    label: 'Bakery Website (Reply Loop)',
+    tag: 'Reply Loop Demo',
+    subtitle: 'Short bakery brief with suggested client reply for pages & deadline',
+    meta: 'Website • Missing -> Confirmed',
+    text: 'Build a website for my bakery.',
+    suggestedReply: 'The website should have five pages and must be completed by 20 January 2027.',
+  },
+  {
+    id: 'mobile-vague',
+    label: 'Vague Mobile App Brief',
+    tag: 'App Checklist',
+    subtitle: 'Tests mobile app detection & app-specific platform/auth/API questions',
+    meta: 'Mobile App • Low clarity',
+    text: 'Build a mobile app with a simple interface.',
+  },
+  {
+    id: 'brand-design',
+    label: 'Brand Identity Design',
+    tag: 'Design Checklist',
+    subtitle: 'Tests design detection & design-specific format/revision/brand questions',
+    meta: 'Design • Brand Identity',
+    text: 'Create a modern brand identity.',
   },
   {
     id: 'contradictory',
